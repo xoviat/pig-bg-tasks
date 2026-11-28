@@ -7,14 +7,14 @@ resolver = "2"
 
 [package]
 name = "pig-bg-tasks"
-version = "0.3.6"
+version = "0.3.7"
 edition = "2021"
 license = "MIT"
 
 [dependencies]
 serde_json = "1"
 # E9 pin: exact version, no ranges.
-mxc-sdk = "1.0.1"
+mxc-sdk = "1.1.0"
 getrandom = "0.4"
 dunce = "1"
 # E9 pin: exact version, no ranges (already in the tree via mxc-sdk).

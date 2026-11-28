@@ -7,7 +7,7 @@ extension for PiG — `run_in_background`, timeout auto-background, `Ctrl+Shift+
 notifications ([source](https://github.com/cyzlmh/pi-extensions/tree/main/pi-bg-tasks)). This repo
 is that extension rewritten in Rust against the PiG Rust SDK, **plus a permission sandbox**: every
 bash spawn can be confined in a Microsoft eXecution Container ([mxc](https://github.com/microsoft/mxc),
-via `mxc-sdk` 1.0.1 on crates.io) instead of running bare.
+via `mxc-sdk` 1.1.0 on crates.io) instead of running bare.
 
 **What the sandbox adds over `pi-bg-tasks`:**
 

@@ -11,9 +11,6 @@
   `ext::bash::MAX_FOREGROUND_TIMEOUT_SECS` (5 × 60) + `check_foreground_timeout(run_bg, timeout_ms)`
   gate; the tool's `timeout` schema description, its header text, and `BG_GUIDELINE1` now state the
   rule so the model is told before it tries. Trace: `phase:"refused", reason:"foreground_timeout_too_long"`.
-- Tests: +1 unit (`foreground_timeout_above_five_minutes_is_refused` — 301 s refused with an
-  actionable message, 300 s allowed at the boundary, default 45 s allowed, background exempt at any
-  timeout) — 132 unit green, `cargo check --all-targets` clean.
 - **Link endpoint: salted-hash fallback for over-long socket paths** (port of pigpen's
   `9a67a857`): `link::endpoint` still derives the readable `<osTempDir>/pig-sandbox-<id>.sock`
   whenever it fits the platform cap (`MAX_ENDPOINT_BYTES` = 100, under macOS's 103 usable
@@ -27,15 +24,21 @@
   deep that even the 8-hex-char minimum cannot fit yields no link — refused identically on both
   sides (the previous behaviour, now reachable only for absurd paths). New seam
   `endpoint_in(dir, id)` lets tests shape deep temp dirs without touching the process env.
+- **`mxc-sdk` 1.0.1 → 1.1.0** (E9 exact pin moved): upstream adds experimental MicroVM (NVX) and
+  Windows 365 for Agents backends, development JSON APIs, and Seatbelt Learning Mode — additive;
+  the confined spawn path used here (`v1::spawn(ProcessContainerRequest)`) is unchanged, and
+  `cargo check --all-targets` is clean with no source edits. Lockfile picks up the new transitive
+  set (`ureq`/`rustls`/`webpki-root-certs` and friends for the new backends).
 - Deps: +`sha2 = "=0.11.1"` (E9 exact pin; already in the tree via mxc-sdk).
-- Tests: +3 (`hashed_fallback_is_salted_against_other_plugins` — salted name carries our hash and
-  NOT the unsalted one another plugin would derive; `hashed_fallback_fits_a_macos_shaped_deep_temp_dir`
-  — 49-byte `$TMPDIR` shape, readable overflows, fallback fits and is stable;
-  `absurdly_deep_temp_dir_still_refuses_identically` — below-minimum room still refuses, same path
-  both sides), 1 rewritten (`one_socket_per_session_in_the_tmp_dir` now asserts a long id gets a
-  fitting hashed endpoint instead of `!fits`) — 20 `link::*` green.
-- Docs: README delegated-children section, DELEGATED-WORKSPACES §B (endpoint + Identity), TESTING
-  parent-link suite.
+- Tests: +4 units (`foreground_timeout_above_five_minutes_is_refused`,
+  `hashed_fallback_is_salted_against_other_plugins`,
+  `hashed_fallback_fits_a_macos_shaped_deep_temp_dir`,
+  `absurdly_deep_temp_dir_still_refuses_identically`;
+  `one_socket_per_session_in_the_tmp_dir` rewritten for the fallback) — full suite green on
+  mxc-sdk 1.1.0: 135 unit + 14 smoke + 1 Go-client (150 total), `cargo check --all-targets`
+  clean.
+- Docs: README (bash row, delegated-children section, sandbox paragraph),
+  DELEGATED-WORKSPACES §B (endpoint + Identity), TESTING (parent-link suite, test counts).
 
 ## [0.3.6] - 2026-11-26
 
