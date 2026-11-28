@@ -14,6 +14,28 @@
 - Tests: +1 unit (`foreground_timeout_above_five_minutes_is_refused` — 301 s refused with an
   actionable message, 300 s allowed at the boundary, default 45 s allowed, background exempt at any
   timeout) — 132 unit green, `cargo check --all-targets` clean.
+- **Link endpoint: salted-hash fallback for over-long socket paths** (port of pigpen's
+  `9a67a857`): `link::endpoint` still derives the readable `<osTempDir>/pig-sandbox-<id>.sock`
+  whenever it fits the platform cap (`MAX_ENDPOINT_BYTES` = 100, under macOS's 103 usable
+  `sun_path` bytes); when it does not — a long session id, or a deep `$TMPDIR` (macOS's measured
+  49-byte `$TMPDIR` + a uuid is already over) — it now falls back to
+  `p<sha256(ENDPOINT_SALT‖id)>.sock`, shrinking the hex (16 → 8 chars, `MIN_HASHED_HEX`) to the
+  bytes the temp dir leaves instead of losing the link. **The hash is salted with a plugin
+  constant** (`pig-bg-tasks.link.endpoint.v1:`) so the shortened name can never collide with
+  another extension's socket derived from the same raw id (pigpen's parent link hashes the id
+  unsalted). Both ends call the same `endpoint`, so derivation stays agreed; only a temp dir so
+  deep that even the 8-hex-char minimum cannot fit yields no link — refused identically on both
+  sides (the previous behaviour, now reachable only for absurd paths). New seam
+  `endpoint_in(dir, id)` lets tests shape deep temp dirs without touching the process env.
+- Deps: +`sha2 = "=0.11.1"` (E9 exact pin; already in the tree via mxc-sdk).
+- Tests: +3 (`hashed_fallback_is_salted_against_other_plugins` — salted name carries our hash and
+  NOT the unsalted one another plugin would derive; `hashed_fallback_fits_a_macos_shaped_deep_temp_dir`
+  — 49-byte `$TMPDIR` shape, readable overflows, fallback fits and is stable;
+  `absurdly_deep_temp_dir_still_refuses_identically` — below-minimum room still refuses, same path
+  both sides), 1 rewritten (`one_socket_per_session_in_the_tmp_dir` now asserts a long id gets a
+  fitting hashed endpoint instead of `!fits`) — 20 `link::*` green.
+- Docs: README delegated-children section, DELEGATED-WORKSPACES §B (endpoint + Identity), TESTING
+  parent-link suite.
 
 ## [0.3.6] - 2026-11-26
 

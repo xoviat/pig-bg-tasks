@@ -77,7 +77,12 @@ already funnels `write_roots: &[String]` into the `ContainerRequest` (`readwrite
    from the SDK (`ctx.get_session_id()`) — at the **single** endpoint
    `<osTempDir>/pig-sandbox-<id>.sock` (the OS temp dir — `%TEMP%` /
    `$TMPDIR` — which both ends already agree on, so parent and child
-   derive the same path even when their config roots differ); an accept
+   derive the same path even when their config roots differ); when that
+   name would overrun the platform's `sun_path` cap (macOS leaves 103
+   usable bytes), `endpoint` falls back to
+   `p<sha256(salt‖id)>.sock` — **salted** with this plugin's own
+   constant, so no other extension's socket derived from the same id can
+   collide, and derived identically on both ends; an accept
    loop serves one connection per request. On Windows
    the endpoint is a real **AF_UNIX socket** (winsock `AF_UNIX` through the
    `uds_windows` crate's `UnixListener`/`UnixStream` — std's own
@@ -112,7 +117,11 @@ already funnels `write_roots: &[String]` into the `ContainerRequest` (`readwrite
    (including `. The user's reason: …`) is unchanged.
 
 4. **Identity.** The endpoint name carries the session id (a uuid — the
-   capability, sufficient for this crate's fat-finger threat model) and
+   capability, sufficient for this crate's fat-finger threat model), or
+   when the id is too long for the socket-path cap, a salted hash of it
+   (the salt keeps the shortened name in this plugin's namespace — the
+   capability property is unchanged: the name is still derived from the
+   id alone) and
    the socket file is user-only (0600 on Unix; the user-owned temp
    directory on Windows). Optional hardening still open: verify the peer
    pid (`SO_PEERCRED`) and correlate `childSession` with the spawner's

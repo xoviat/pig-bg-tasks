@@ -31,7 +31,11 @@
 //!
 //! There is exactly **one** endpoint per session — the OS temp dir holds
 //! [`endpoint`]'s socket file — so parent and child derive the same path
-//! from knowledge they already share (no config root to agree on).
+//! from knowledge they already share (no config root to agree on). The
+//! readable `pig-sandbox-<id>.sock` name is used whenever it fits the
+//! platform's socket-path cap; a longer id (or a deeper temp dir) falls
+//! back to a **salted hash** of the id — still derived identically on
+//! both ends, still in this plugin's own namespace.
 //!
 //! Wire: one JSON object per line, versioned by `v`.
 //! Requests are `{"v":1,"op":"policy"|"ask"|"policy-update"|"watch-tasks", …}`;
@@ -76,10 +80,25 @@ pub const ASK_TIMEOUT: Duration = Duration::from_secs(300);
 pub const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Windows AF_UNIX `sun_path` is 108 bytes including the terminator;
-/// macOS `sockaddr_un.sun_path` is 104. An endpoint at or over this length
-/// cannot bind or connect on either platform, so both ends refuse it
-/// deterministically — one socket, refused the same way on both sides.
+/// macOS `sockaddr_un.sun_path` is 104 (103 usable bytes). An endpoint at
+/// or over this length cannot bind or connect on either platform, so the
+/// cap (100, under macOS's usable 103) applies to EVERY name this module
+/// derives — readable or hashed — and both ends refuse a name over it
+/// deterministically. One socket, refused the same way on both sides.
 const MAX_ENDPOINT_BYTES: usize = 100;
+
+/// Salt for the hashed endpoint fallback: a plugin-constant prefix mixed
+/// into the session id before hashing, so this link's shortened names can
+/// never collide with another extension's socket derived from the same id
+/// (e.g. pigpen's parent link, which hashes the raw id). Both ends of
+/// THIS link share the constant, so the derivation stays agreed — the
+/// location is still derived, never passed.
+const ENDPOINT_SALT: &[u8] = b"pig-bg-tasks.link.endpoint.v1:";
+
+/// Shortest hashed name a shrink may land on: `p` + 8 hex chars (32 bits
+/// of the salted id) — far more concurrent sessions than one machine can
+/// run, and below this the endpoint stays over the limit and is refused.
+const MIN_HASHED_HEX: usize = 8;
 
 /// One request/reply frame.
 const MAX_LINE_BYTES: usize = 256 * 1024;
@@ -123,15 +142,66 @@ pub fn socket_dir() -> PathBuf {
     std::env::temp_dir()
 }
 
-/// The single agreed endpoint: `<socketDir>/pig-sandbox-<id>.sock`. One
-/// socket per session transports everything that crosses the link — the
-/// child's `policy` fetch, the `ask` relay, the parent's
-/// `policy-update` when its permission level changes, and the child's
-/// `watch-tasks` subscription to this session's task busy state. Both
-/// ends derive it from the session id; the location is agreed on, never
-/// passed.
+/// The single agreed endpoint: `<socketDir>/pig-sandbox-<id>.sock` while
+/// that name fits the platform's socket address limit — the readable form,
+/// carrying the id — and a **salted-hash fallback**
+/// (`<socketDir>/p<sha256(ENDPOINT_SALT‖id)>…`, shrunk to the bytes the
+/// temp dir leaves) when it does not: a long id, or a temp dir as deep as
+/// macOS's `$TMPDIR`, would otherwise get no link at all. One socket per
+/// session transports everything that crosses the link — the child's
+/// `policy` fetch, the `ask` relay, the parent's `policy-update` when its
+/// permission level changes, and the child's `watch-tasks` subscription to
+/// this session's task busy state. Both ends derive the path from the
+/// session id alone through this same function; the location is agreed
+/// on, never passed. Only a temp dir so deep that even the minimum hashed
+/// name cannot fit yields no link — refused identically on both sides.
 pub fn endpoint(session_id: &str) -> PathBuf {
-    socket_dir().join(format!("pig-sandbox-{}.sock", safe_id(session_id)))
+    endpoint_in(&socket_dir(), session_id)
+}
+
+/// [`endpoint`] against an explicit socket directory (the seam the tests
+/// use to shape deep temp dirs without touching the process-global env).
+fn endpoint_in(dir: &Path, session_id: &str) -> PathBuf {
+    // Readable name first: the id stays visible in the path whenever it
+    // fits (the normal case — uuids fit a shallow temp dir).
+    let readable = dir.join(format!("pig-sandbox-{}.sock", safe_id(session_id)));
+    if fits(&readable) {
+        return readable;
+    }
+    // Salted hash of the id, shrunk to whatever bytes this directory
+    // leaves. Deterministic and derived on both ends, so parent and child
+    // still agree; the salt keeps the name in this plugin's own namespace.
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(ENDPOINT_SALT);
+    h.update(session_id.as_bytes());
+    let hex = hex_encode(h.finalize().as_ref());
+    // `p` + 16 hex + `.sock` (22 bytes) while there is room for it…
+    let full = format!("p{}.sock", &hex[..16]);
+    if fits(&dir.join(&full)) {
+        return dir.join(full);
+    }
+    // …then the hash alone, shrinking to the room the dir leaves, never
+    // below MIN_HASHED_HEX characters.
+    for keep in (MIN_HASHED_HEX..16).rev() {
+        let name = format!("p{}", &hex[..keep]);
+        if fits(&dir.join(&name)) {
+            return dir.join(name);
+        }
+    }
+    // Even the minimum does not fit this temp dir: hand back a name that
+    // cannot bind — `fits` refuses it identically on both ends (the old
+    // behaviour, now only reachable for absurdly deep temp dirs).
+    dir.join(format!("p{}", &hex[..MIN_HASHED_HEX]))
+}
+
+/// Lowercase hex of `bytes` (no hex crate: two lines, no new dep surface).
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
 }
 
 /// Whether `p` fits the platform's socket address limit (see
@@ -381,10 +451,72 @@ mod tests {
         );
         assert_eq!(a.parent(), Some(socket_dir().as_path()), "{a:?}");
         assert!(fits(&a), "{a:?}");
-        // An id that would outrun the platform's `sun_path` gets no
-        // endpoint at all — one socket, refused the same way on both sides.
+        // An id that would outrun the platform's `sun_path` no longer loses
+        // the link: `endpoint` falls back to a salted hash of the id —
+        // still one socket, still derived identically on both sides.
         let long = endpoint(&"x".repeat(200));
-        assert!(!fits(&long), "{long:?}");
+        assert!(fits(&long), "{long:?}");
+        assert_ne!(long, a, "the fallback is a different name");
+        let long_name = long.file_name().unwrap().to_string_lossy();
+        assert!(long_name.starts_with('p') && long_name.ends_with(".sock"), "{long_name}");
+        assert!(!long_name.contains('x'), "hashed, not the raw id: {long_name}");
+        assert_eq!(long, endpoint(&"x".repeat(200)), "still deterministic");
+    }
+
+    /// The fallback is SALT-scoped: another extension hashing the same raw
+    /// session id (pigpen's parent link hashes the id unsalted) must never
+    /// derive this plugin's socket name — same id, different namespace.
+    #[test]
+    fn hashed_fallback_is_salted_against_other_plugins() {
+        let id = "session-id-long-enough-to-overflow-the-readable-name-".repeat(4);
+        let ours = endpoint(&id);
+        let name = ours.file_name().unwrap().to_string_lossy().into_owned();
+        // the unsalted form another plugin would derive from the same id:
+        // sha256(id) hex, first 16 chars — must NOT be our name
+        use sha2::{Digest, Sha256};
+        let unsalted = hex_encode(&Sha256::digest(id.as_bytes()));
+        assert!(!name.contains(&unsalted[..16]), "{name} leaks the unsalted hash");
+        // and our own derivation is the salted one, stable across calls
+        let mut h = Sha256::new();
+        h.update(ENDPOINT_SALT);
+        h.update(id.as_bytes());
+        let salted = hex_encode(h.finalize().as_ref());
+        assert!(name.contains(&salted[..16]), "{name} must carry the salted hash");
+        assert_eq!(ours, endpoint(&id), "both ends derive it identically");
+    }
+
+    /// A macOS-shaped deep `$TMPDIR` (49 bytes) plus a uuid overflows the
+    /// readable name; the hashed fallback must still fit under the same
+    /// cap that macOS's 103 usable `sun_path` bytes enforce.
+    #[test]
+    fn hashed_fallback_fits_a_macos_shaped_deep_temp_dir() {
+        // $TMPDIR on macOS measured at 49 usable bytes (per pigpen's link
+        // fix); build it exactly rather than hand-count a literal.
+        let base = "/var/folders/xx/";
+        let dir_s = format!("{base}{}T", "y".repeat(49 - base.len() - 1));
+        assert_eq!(dir_s.len(), 49, "macOS $TMPDIR shape");
+        let dir = Path::new(&dir_s);
+        let id = "018f2c3d-4e5b-7a8b-9c0d-1e2f3a4b5c6d"; // uuidv7, 36 chars
+        let readable = dir.join(format!("pig-sandbox-{id}.sock"));
+        assert!(!fits(&readable), "the readable name must overflow: {readable:?}");
+        let p = endpoint_in(dir, id);
+        assert!(fits(&p), "{p:?}");
+        let name = p.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with('p') && name.ends_with(".sock"), "{name}");
+        assert_eq!(p, endpoint_in(dir, id), "both ends agree");
+    }
+
+    /// Below MIN_HASHED_HEX the endpoint stays over the limit and both
+    /// sides refuse it identically (no socket, fail-closed) — only an
+    /// absurdly deep temp dir reaches this.
+    #[test]
+    fn absurdly_deep_temp_dir_still_refuses_identically() {
+        // deep enough that `p` + MIN_HASHED_HEX + dir + sep >= the cap
+        let dir_s = format!("/{}", "d".repeat(MAX_ENDPOINT_BYTES));
+        let dir = Path::new(&dir_s);
+        let p = endpoint_in(dir, "sess-1");
+        assert!(!fits(&p), "{p:?}");
+        assert_eq!(p, endpoint_in(dir, "sess-1"), "refused the same way both sides");
     }
 
     #[test]

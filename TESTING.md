@@ -225,7 +225,8 @@ cargo check --target x86_64-unknown-linux-gnu --all-targets   # cross-platform g
 
 The parent-link suite (`link::*`, 17 tests, plus 4 `policy::inherit`
 tests) is part of the unit run: AF_UNIX framing + the single tmp-dir
-endpoint derivation (`<osTempDir>/pig-sandbox-<id>.sock`), `policy` over
+endpoint derivation (`<osTempDir>/pig-sandbox-<id>.sock`, plus the salted
+hash fallback for ids too long for `sun_path`), `policy` over
 the socket, ask → the parent's dialog verdict (allow / deny-with-reason /
 cancel / headless-parent refusal), `escalate::approve` over the socket
 (allow / deny / cancel / unreachable parent), the client's own deadline,

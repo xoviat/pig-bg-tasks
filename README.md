@@ -165,7 +165,12 @@ A delegated child — any process whose environment carries `PIG_PARENT_SESSION`
 the session that spawned it (pi-subagents' one provenance marker) — orients to its parent over one
 AF_UNIX socket per session: `<osTempDir>/pig-sandbox-<sessionId>.sock` — the OS temp dir
 (`%TEMP%` / `$TMPDIR`), which both ends already agree on, so no config root has to be shared — on
-every platform (Windows binds a real winsock `AF_UNIX` socket through the `uds_windows` crate). That single socket transports
+every platform (Windows binds a real winsock `AF_UNIX` socket through the `uds_windows` crate). A
+name too long for the platform's `sun_path` cap (a long session id, or a deep `$TMPDIR` — macOS
+leaves 103 usable bytes) falls back to `p<sha256(salt‖sessionId)>.sock`, **salted** so no other
+extension's socket derived from the same id can collide; both ends derive it identically, and only
+an absurdly deep temp dir (below the 8-hex-char minimum) gets no link — refused the same way on
+both sides. That single socket transports
 everything that crosses the link: the policy fetch, the ask relay, the parent's pushed policy
 updates, and the child's subscription to the parent's **task busy state**. Both ends are this extension — and **no new model tools**: the child's approval is asked of
 the parent session's user through the parent session's own dialog.
