@@ -28,10 +28,17 @@ const ENV_REDIRECT_GUIDELINE: &str = "Never work around the sandbox by relocatin
 const ESCALATION_GUIDELINE: &str = "When a sandbox denial marker appears, you may retry the exact same call once with sandbox_permissions (the narrowest wider mode that suffices) plus justification; the user is asked to approve and may attach a reason when denying. Never send escalation fields before a denial — such requests are ignored and the call runs confined. If denied or unavailable, stop and explain instead of working around it.";
 
 const BG_GUIDELINE1: &str =
-    "Use bash with run_in_background=true when a command is expected to run for a long time (dev servers, watchers, long builds).";
+    "Use bash with run_in_background=true when a command is expected to run for a long time (dev servers, watchers, long builds). Foreground timeouts above 5 minutes (300 s) are refused — a long-running command must start in the background.";
 const BG_GUIDELINE2: &str = "After starting a background command, do NOT wait on it or poll its output — you will be automatically notified when it completes; continue with other work or return control to the user.";
 const BG_GUIDELINE3: &str = "Never block the turn with a bare `sleep N` or a long foreground polling loop. If a readiness gate is truly unavoidable (e.g. wait for a server to print READY before running tests), use a bounded foreground poll with a short timeout (e.g. `timeout 30 bash -c 'until grep -q READY log; do sleep 0.5; done'`) — it auto-backgrounds at the timeout and you will be notified.";
 const BG_GUIDELINE4: &str = "Check background task status with bg_list; read a task's output with bg_output (a non-blocking snapshot); stop one with bg_stop.";
+
+/// The foreground timeout cap: a call WITHOUT `run_in_background` may not
+/// ask for more than 5 minutes of foreground waiting. Above this the tool
+/// refuses (fail-closed, nothing executes) and points at
+/// `run_in_background=true` — a foreground block this long stalls the turn,
+/// and in print/RPC mode there is no auto-background to save it.
+pub const MAX_FOREGROUND_TIMEOUT_SECS: u64 = 5 * 60;
 
 /// The single composed bash tool.
 pub fn bash_definition() -> ToolDefinition {
@@ -41,14 +48,15 @@ pub fn bash_definition() -> ToolDefinition {
         "Bash (sandboxed)",
         format!(
             "Run a bash command. Long-running commands auto-background after the timeout. \
-             Set run_in_background=true to start in the background immediately. \
+             Set run_in_background=true to start in the background immediately (foreground timeouts \
+             above 5 minutes are refused). \
              Use Ctrl+Shift+B or /bg to manually background a running command.\n\n{SANDBOX_NOTE}"
         ),
         json!({
             "type": "object",
             "properties": {
                 "command": {"type": "string", "description": "Shell command to run"},
-                "timeout": {"type": "number", "description": "Timeout in seconds (default: 45). A foreground command past the timeout auto-backgrounds instead of dying."},
+                "timeout": {"type": "number", "description": format!("Timeout in seconds (default: 45). Foreground calls (no run_in_background) are refused above {MAX_FOREGROUND_TIMEOUT_SECS} s (5 minutes) — use run_in_background=true for longer runs. A foreground command past the timeout auto-backgrounds instead of dying.")},
                 "run_in_background": {"type": "boolean", "description": format!("Set to true to run this command in the background immediately. Output is saved to {}/<taskId>.log.", log_dir.display())},
                 "description": {"type": "string", "description": "Short description of what this command does"},
                 "sandbox_permissions": {
@@ -96,11 +104,6 @@ fn bash_execute(ctx: &Context, params: Value) -> ToolResult {
     }
     let cfg = config_for(ctx);
 
-    let rc = match resolve_call(ctx, &params, &cfg, &command) {
-        Ok(rc) => rc,
-        Err(e) => return ToolResult::Error(e), // fail-closed: nothing executed
-    };
-
     let run_bg = params.get("run_in_background").and_then(Value::as_bool).unwrap_or(false);
     let desc = params.get("description").and_then(Value::as_str).unwrap_or("").to_string();
     let timeout_ms = params
@@ -109,6 +112,21 @@ fn bash_execute(ctx: &Context, params: Value) -> ToolResult {
         .filter(|v| *v > 0.0)
         .map(|v| (v * 1000.0) as u64)
         .unwrap_or(crate::bg::DEFAULT_TIMEOUT_MS);
+
+    // Foreground timeout cap — checked BEFORE resolve_call so a refused call
+    // consumes nothing (no denial-ledger entry, no spawn, no convergence).
+    if let Err(e) = check_foreground_timeout(run_bg, timeout_ms) {
+        crate::bg::dbg::trace(json!({
+            "phase": "refused", "reason": "foreground_timeout_too_long",
+            "timeout_ms": timeout_ms, "cwd": cwd
+        }));
+        return ToolResult::Error(e);
+    }
+
+    let rc = match resolve_call(ctx, &params, &cfg, &command) {
+        Ok(rc) => rc,
+        Err(e) => return ToolResult::Error(e), // fail-closed: nothing executed
+    };
 
     let id = reg.new_job_id();
     let log_path = crate::bg::registry::log_path_for(&id).to_string_lossy().into_owned();
@@ -177,6 +195,21 @@ fn bash_execute(ctx: &Context, params: Value) -> ToolResult {
     run_foreground(
         ctx, &reg, &port, spec, rc, id, command, log_path, timeout_ms, &cfg, &session_id, &tcid,
     )
+}
+
+/// Fail-closed gate for the 5-minute foreground timeout cap. Background
+/// calls are exempt (they never block the turn), so is any foreground call
+/// at or under the cap — the cap bites only on an explicit over-long ask.
+fn check_foreground_timeout(run_bg: bool, timeout_ms: u64) -> Result<(), String> {
+    if run_bg || timeout_ms <= MAX_FOREGROUND_TIMEOUT_SECS * 1000 {
+        return Ok(());
+    }
+    Err(format!(
+        "REFUSED: a foreground command may not use a timeout longer than {MAX_FOREGROUND_TIMEOUT_SECS}s \
+         (5 minutes); the command was NOT executed. Use run_in_background=true for commands expected \
+         to run longer than that (you will be notified when it completes), or pass timeout <= \
+         {MAX_FOREGROUND_TIMEOUT_SECS}."
+    ))
 }
 
 fn with_notes(text: &str, notes: &str) -> String {
@@ -455,6 +488,22 @@ mod tests {
     /// GH_TOKEN injection is scoped to workspace-write: read-only spawns
     /// stay tokenless, and danger-full-access (bare) needs no injection
     /// because wincred is readable outside the container.
+    /// The 5-minute cap refuses an over-long FOREGROUND timeout, allows the
+    /// cap itself and anything under it, and never touches background calls.
+    #[test]
+    fn foreground_timeout_above_five_minutes_is_refused() {
+        let cap_ms = MAX_FOREGROUND_TIMEOUT_SECS * 1000;
+        // over the cap → refused, with an actionable message
+        let err = check_foreground_timeout(false, cap_ms + 1).expect_err("301s must refuse");
+        assert!(err.contains("REFUSED"), "{err}");
+        assert!(err.contains("run_in_background=true"), "{err}");
+        // at or under the cap → allowed (boundary inclusive)
+        assert!(check_foreground_timeout(false, cap_ms).is_ok(), "exactly 300s allowed");
+        assert!(check_foreground_timeout(false, 45_000).is_ok(), "default 45s allowed");
+        // background is exempt at any timeout
+        assert!(check_foreground_timeout(true, u64::MAX).is_ok(), "background exempt");
+    }
+
     #[test]
     fn gh_token_injection_is_workspace_write_only() {
         let _t =

@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.3.7] - 2026-11-28
+
+- **Foreground timeout cap at 5 minutes**: a `bash` call without `run_in_background` that asks for a
+  `timeout` longer than 300 s is now **refused** (fail-closed, `REFUSED: a foreground command may not
+  use a timeout longer than 300s …`) instead of silently blocking the turn. The check runs before
+  `resolve_call`, so a refused call consumes nothing — no denial-ledger entry, no sandbox
+  convergence, no spawn. `run_in_background=true` is exempt at any timeout (it never blocks the turn),
+  and the cap boundary is inclusive: exactly 300 s still runs. Mechanism: new
+  `ext::bash::MAX_FOREGROUND_TIMEOUT_SECS` (5 × 60) + `check_foreground_timeout(run_bg, timeout_ms)`
+  gate; the tool's `timeout` schema description, its header text, and `BG_GUIDELINE1` now state the
+  rule so the model is told before it tries. Trace: `phase:"refused", reason:"foreground_timeout_too_long"`.
+- Tests: +1 unit (`foreground_timeout_above_five_minutes_is_refused` — 301 s refused with an
+  actionable message, 300 s allowed at the boundary, default 45 s allowed, background exempt at any
+  timeout) — 132 unit green, `cargo check --all-targets` clean.
+
 ## [0.3.6] - 2026-11-26
 
 - **Agent `bin` helpers on the bash PATH**: every spawn (confined *and* bare) now prepends
