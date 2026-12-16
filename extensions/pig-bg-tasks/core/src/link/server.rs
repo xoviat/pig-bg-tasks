@@ -906,7 +906,7 @@ mod tests {
                     let mut a = ask(&uuid);
                     a.title = title.to_string();
                     match client::ask(&parent, &a) {
-                        Ok(out) => Ok(crate::ext::resolve::verdict_decision(&out)),
+                        Ok(out) => Ok(crate::link::client::verdict_decision(&out)),
                         Err(e) => Err(crate::link::channel_unreachable(&a.mode, &parent, &e)),
                     }
                 }),

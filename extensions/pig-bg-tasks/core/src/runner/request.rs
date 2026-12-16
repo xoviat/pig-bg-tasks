@@ -84,11 +84,49 @@ pub const READONLY_ROOT: &str = "C:\\";
 #[cfg(not(windows))]
 pub const READONLY_ROOT: &str = "/";
 
-/// Build the confined spawn request for `argv` with the epoch's write roots.
+/// Where a request will be enforced. Everything backend-specific follows
+/// the TARGET rather than the host compiling this code: the `wsl` jobs build
+/// a [`Target::Linux`] request on a Windows host and apply it inside the
+/// distro, where mxc resolves to Bubblewrap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    /// This host (Windows → ProcessContainer, macOS → Seatbelt, Linux →
+    /// Bubblewrap): host command-line quoting, [`READONLY_ROOT`], the
+    /// agent-helper PATH prepend, and — on a Linux host — Bubblewrap's
+    /// deny-only ingress.
+    Host,
+    /// A Linux guest (today: inside WSL): POSIX `/bin/sh -c` quoting, `/` as
+    /// the read-only root, deny-only ingress (Bubblewrap refuses any
+    /// inbound-accepting posture), and no host-side helper PATH prepend
+    /// (those directories are Windows paths).
+    Linux,
+}
+
+/// Read-only root for a target: [`READONLY_ROOT`] here, `/` in a Linux guest.
+pub fn readonly_root(target: Target) -> &'static str {
+    match target {
+        Target::Host => READONLY_ROOT,
+        Target::Linux => "/",
+    }
+}
+
+/// Build the confined spawn request for `argv` on THIS host with the
+/// epoch's write roots ([`Target::Host`]).
+pub fn build_request(
+    argv: &[String],
+    cwd: &str,
+    env_extra: &[(String, String)],
+    write_roots: &[String],
+) -> ContainerRequest {
+    build_request_for(Target::Host, argv, cwd, env_extra, write_roots)
+}
+
+/// Build the confined spawn request for `argv` under `target`'s rules.
 ///
-/// - filesystem: `write_roots` read-write + [`READONLY_ROOT`] read-only
+/// - filesystem: `write_roots` read-write + the target's read-only root
 ///   (E4/E5 rule);
-/// - network: always allowed (README product posture — srt-win parity);
+/// - network: always allowed (README product posture — srt-win parity),
+///   except that a Linux guest takes Bubblewrap's deny-only ingress;
 /// - UI: enabled (`ui.disable=false`) — cmd/powershell/brush console init
 ///   needs win32k on this host (E8 quirk);
 /// - env: supplied entries layer over the inherited default (E8 quirk:
@@ -98,28 +136,41 @@ pub const READONLY_ROOT: &str = "/";
 /// - timeout: `0` = no backend timeout (schema §process.timeout) — the bg
 ///   layer's auto-background and the tool's own timers govern;
 /// - cwd: explicit (E8 quirk: backend default is not the caller's dir).
-pub fn build_request(
+pub fn build_request_for(
+    target: Target,
     argv: &[String],
     cwd: &str,
     env_extra: &[(String, String)],
     write_roots: &[String],
 ) -> ContainerRequest {
-    let mut req = ContainerRequest::new(command_line(argv));
+    let mut req = ContainerRequest::new(command_line_for(target, argv));
     req.containment = Containment::Process;
     req.filesystem = Some(FilesystemPolicy {
         readwrite_paths: write_roots.to_vec(),
-        readonly_paths: vec![READONLY_ROOT.to_string()],
+        readonly_paths: vec![readonly_root(target).to_string()],
         denied_paths: vec![],
         clear_policy_on_exit: Some(true),
     });
+    // Bubblewrap (the Linux backend — e.g. mxc running inside WSL) refuses
+    // any inbound-accepting posture: slirp has no route in and the schema
+    // carries no port list to forward, so ingress is deny-only there (both
+    // fields must be deny). Windows (ProcessContainer) and macOS (Seatbelt)
+    // keep allow/allow — the README product posture. A native Linux host
+    // hits the same Bubblewrap rule.
+    let deny_ingress = target == Target::Linux || cfg!(target_os = "linux");
+    let ingress_action = if deny_ingress {
+        NetworkAction::Deny
+    } else {
+        NetworkAction::Allow
+    };
     req.network = Some(NetworkPolicy {
         egress: Some(NetworkEgressPolicy {
             default: Some(NetworkAction::Allow),
             ..Default::default()
         }),
         ingress: Some(NetworkIngressPolicy {
-            default: Some(NetworkAction::Allow),
-            host_loopback: Some(NetworkAction::Allow),
+            default: Some(ingress_action),
+            host_loopback: Some(ingress_action),
         }),
         ..Default::default()
     });
@@ -136,8 +187,9 @@ pub fn build_request(
     // Agent helpers + userland applets first on PATH (resolve order:
     // `<agentDir>/bin`, applets, then inherited host). An env_extra PATH
     // (callers today pass none) stays the base — child_path prepends to it
-    // instead of being replaced.
-    if !userland_dir().is_empty() || !helpers_dir().is_empty() {
+    // instead of being replaced. Host-side dirs only: a Linux guest's PATH
+    // must not carry Windows helper directories.
+    if target == Target::Host && (!userland_dir().is_empty() || !helpers_dir().is_empty()) {
         let idx = env.iter().position(|(k, _)| k.eq_ignore_ascii_case("PATH"));
         match idx {
             Some(i) => {
@@ -159,10 +211,21 @@ pub fn build_request(
 /// quoted for the parser this host's backend feeds it to — see
 /// [`command_line_windows`] / [`command_line_posix`].
 pub fn command_line(argv: &[String]) -> String {
-    if cfg!(windows) {
-        command_line_windows(argv)
-    } else {
-        command_line_posix(argv)
+    command_line_for(Target::Host, argv)
+}
+
+/// Join argv under `target`'s parser: Windows `CommandLineToArgvW` rules
+/// for [`Target::Host`] on Windows, POSIX `/bin/sh -c` rules for a Linux
+/// guest (mxc maps the Bubblewrap backend to PosixShell — see
+/// [`command_line_posix`]).
+pub fn command_line_for(target: Target, argv: &[String]) -> String {
+    match target {
+        Target::Linux => command_line_posix(argv),
+        // Host rules follow the host OS (Windows → CommandLineToArgvW,
+        // otherwise POSIX) — dispatch directly so this never calls back into
+        // `command_line`.
+        Target::Host if cfg!(windows) => command_line_windows(argv),
+        Target::Host => command_line_posix(argv),
     }
 }
 
@@ -352,6 +415,47 @@ mod tests {
         }
     }
 
+    /// A Linux-guest request (the `wsl` jobs build this on Windows and apply
+    /// it inside the distro): POSIX quoting, `/` read-only, deny-only
+    /// ingress, and no Windows helper directories on PATH.
+    #[test]
+    fn linux_target_request_shape() {
+        let _t = TEST_MU.lock().unwrap_or_else(|e| e.into_inner());
+        set_userland_dir(r"C:\ubin");
+        set_helpers_dir(r"C:\agent\bin");
+        let roots = vec!["/mnt/c/ws".to_string(), "/tmp".to_string()];
+        let req = build_request_for(
+            Target::Linux,
+            &args(&["/bin/bash", "-c", "echo hi"]),
+            "/mnt/c/ws",
+            &[("FOO".into(), "bar".into())],
+            &roots,
+        );
+        assert_eq!(
+            req.command,
+            "/bin/bash -c 'echo hi'",
+            "POSIX quoting: Bubblewrap parses through /bin/sh -c"
+        );
+        assert_eq!(req.working_directory.as_deref(), Some("/mnt/c/ws"));
+        let fs = req.filesystem.expect("fs");
+        assert_eq!(fs.readonly_paths, vec!["/".to_string()]);
+        assert_eq!(fs.readwrite_paths, roots);
+        let net = req.network.expect("net");
+        assert_eq!(net.egress.unwrap().default, Some(NetworkAction::Allow));
+        let ing = net.ingress.expect("ingress");
+        assert_eq!(ing.default, Some(NetworkAction::Deny), "Bubblewrap is deny-only inbound");
+        assert_eq!(ing.host_loopback, Some(NetworkAction::Deny));
+        let env = req.environment.expect("env");
+        assert!(
+            !env.iter().any(|(k, _)| k.eq_ignore_ascii_case("path")),
+            "Windows helper dirs must not leak into a Linux guest: {env:?}"
+        );
+        assert!(env.contains(&("FOO".into(), "bar".into())));
+        assert!(env.contains(&("LC_MESSAGES".into(), "C".into())));
+        set_userland_dir("");
+        set_helpers_dir("");
+    }
+
     #[test]
     fn request_shape() {
         let _t = TEST_MU.lock().unwrap_or_else(|e| e.into_inner());
@@ -385,8 +489,15 @@ mod tests {
         let net = req.network.expect("net");
         assert_eq!(net.egress.unwrap().default, Some(NetworkAction::Allow));
         let ing = net.ingress.unwrap();
-        assert_eq!(ing.default, Some(NetworkAction::Allow));
-        assert_eq!(ing.host_loopback, Some(NetworkAction::Allow));
+        // Ingress posture follows the host backend: Bubblewrap (Linux, e.g.
+        // mxc inside WSL) accepts deny only; Windows/macOS allow.
+        let (want_default, want_loopback) = if cfg!(target_os = "linux") {
+            (NetworkAction::Deny, NetworkAction::Deny)
+        } else {
+            (NetworkAction::Allow, NetworkAction::Allow)
+        };
+        assert_eq!(ing.default, Some(want_default));
+        assert_eq!(ing.host_loopback, Some(want_loopback));
         assert_eq!(req.inherit_default_environment, Some(true), "PATH needs inherit (E8)");
         let env = req.environment.expect("env");
         assert!(env.contains(&("FOO".into(), "bar".into())));

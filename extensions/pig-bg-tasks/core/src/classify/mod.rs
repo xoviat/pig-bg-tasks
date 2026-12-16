@@ -38,6 +38,25 @@ pub static WINDOWS_RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
     }]
 });
 
+/// WSL runner failures: the in-WSL `pig-wsl-runner` died before the command
+/// ran (payload refused, no shell in the distro, mxc/Bubblewrap refused the
+/// spawn). These strings only ever appear in the runner's own fail-closed
+/// messages, never in ordinary command output.
+pub static WSL_RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
+    vec![Rule {
+        allowed_exit_codes: None,
+        fatal_signatures: [
+            "[pig-wsl] payload",
+            "[pig-wsl] spawn failed",
+            "sandbox_unavailable",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect(),
+        informational_lines: Vec::new(),
+    }]
+});
+
 /// Cover an operator-supplied `runnerCommand` (parity field; ignored by this
 /// build's Windows-only runner selection).
 pub static CUSTOM_RUNNER_SIGNATURES: &[&str] = &["read-only file system", "permission denied"];

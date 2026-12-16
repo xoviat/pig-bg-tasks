@@ -14,7 +14,8 @@ via `mxc-sdk` 1.1.0 on crates.io) instead of running bare.
 - **One composed `bash` tool** — sandbox params (`sandbox_permissions`, `justification`) and bg
   params (`run_in_background`, `timeout`, `description`) in a single tool with one execute path.
   Every spawn — foreground, quick-window, background — goes through the same spec builder; the only
-  unconfined path is an explicit `danger-full-access`.
+  unconfined path is an explicit `danger-full-access`. On Windows, `wsl=true` moves the command into
+  a WSL distro under the same mode ([below](#running-inside-wsl-wsltrue)).
 - **Permission modes** with fail-closed confinement, denial-first escalation and denial
   classification ([below](#how-the-sandbox-works)).
 - **`/sandbox [mode]`** — inspect or switch the mode process-wide.
@@ -28,10 +29,14 @@ non-malicious model — not adversarial isolation.
 or Seatbelt (macOS) — and the bare path is platform-native (job-object tree kill on Windows,
 process-group kill on Unix; Git Bash on Windows, `bash` on PATH elsewhere). **Windows is the
 runtime-tested platform** (gates E1–E10 + R11 in `RUST-DECISION.md`, smoke matrix 14/14,
-acceptance runs in `TESTING.md`); **Linux/macOS are verified by inspection** — the cross-target
-gate `cargo check --target x86_64-unknown-linux-gnu --all-targets` is clean, and the smoke matrix
-self-skips where the host lacks a shell or the mxc backend (Linux: `bwrap` on PATH) instead of
-failing.
+acceptance runs in `TESTING.md`); **Linux is now runtime-tested too**, through the `wsl` jobs: the
+first job compiles the engine inside a real distro and `tests/wsl_job.rs` asserts the Bubblewrap
+confinement, the tree kill and the release-cache contract (the smoke matrix still self-skips where
+the host lacks a shell or the mxc backend). The old Windows→Linux cross check
+(`cargo check --target x86_64-unknown-linux-gnu --all-targets`) is no longer the gate: it dies in
+`openssl-sys`, since cross-compiling mxc's native-tls needs a target-matching OpenSSL no Windows
+host has — a native `cargo check --all-targets` inside WSL is strictly stronger and is the check
+`TESTING.md` records. **macOS remains verified by inspection.**
 
 ## Install / develop
 
@@ -70,7 +75,7 @@ Rules that are easy to get wrong (full recipe: **`TESTING.md`**):
 
 | tool | notes |
 |---|---|
-| `bash` | composed: sandbox params (`sandbox_permissions`, `justification`) + bg params (`run_in_background`, `timeout`, `description`). Denial-first escalation. 2 s quick-completion window (then live streaming); timeout auto-background (default 45 s) is **interactive-only** — in print/RPC the command runs out. A **foreground timeout above 5 min (300 s) is refused** (fail-closed, before the denial ledger) — long runs must use `run_in_background=true`. |
+| `bash` | composed: sandbox params (`sandbox_permissions`, `justification`) + bg params (`run_in_background`, `timeout`, `description`) + `wsl` (Windows: run inside WSL under the same mode). Denial-first escalation. 2 s quick-completion window (then live streaming); timeout auto-background (default 45 s) is **interactive-only** — in print/RPC the command runs out. A **foreground timeout above 5 min (300 s) is refused** (fail-closed, before the denial ledger) — long runs must use `run_in_background=true`. |
 | `bg_list` | running first, then recent terminal (lazy eviction of notified jobs). |
 | `bg_output` | meta + last 32 KiB + log path; latches the completion notification. |
 | `bg_stop` | Job-object terminate (whole tree) + bounded wait; latches silently first, returns real outcome. |
@@ -137,6 +142,44 @@ Bubblewrap on Linux, Seatbelt on macOS; there is no long-lived sandbox:
    group (`kill(-pgid)`) — `bg_stop`, session shutdown, and hard extension death take the whole
    tree; confined spawns die through the mxc process handle (Windows terminate is immediate; no
    SIGTERM).
+
+### Running inside WSL (`wsl=true`)
+
+On Windows the `bash` tool takes `wsl=true`: the command runs **inside a WSL distro** under the
+same permission mode. There is exactly one confinement, and it is on the Linux side — the host
+spawns `wsl.exe … sh <bootstrap>` **bare**, and the bootstrap is job setup, not policy:
+
+1. **Everything compiling needs is installed inside the job** (so inside the job's clock, its log
+   and its kill tree): `build-essential pkg-config libssl-dev curl ca-certificates bubblewrap
+   slirp4netns iptables uidmap` through a nested `wsl.exe -u root` — only when something is
+   actually missing — then rustup (minimal profile) when `cargo` is absent.
+2. **The runner is compiled from source as a release binary** (`cargo build --release`, in
+   `extensions/pig-bg-tasks/core`). Nothing binary ships with the package — `npm pack` carries
+   sources only, and the build IS the distribution. The cost is **paid once per extension
+   version**: the job carries a content hash of `Cargo.toml`, `Cargo.lock` and every
+   `src/**/*.rs` (the cell-key idea applied to this binary), and the bootstrap looks for
+   `<configRoot>/cache/pig-bg-tasks/wsl-runner/<distro>/<key>/pig-wsl-runner` **before doing any
+   work at all** — a hit execs the cached release binary directly (no apt, no rustup, no cargo,
+   about a second end to end); a miss installs what compiling needs, builds, strips and publishes
+   into that entry atomically (the cache keeps the newest three keys, so an upgraded version
+   evicts the old one). Only release binaries run, inside WSL and outside — pig's cell build
+   already produces the release `runner.exe` on the host side.
+3. **The runner applies the same policy**: it builds the very same `ContainerRequest` the host
+   would have built — same mode, same write roots translated to `/mnt/<drive>/…`, `Target::Linux`
+   (POSIX `/bin/sh -c` quoting, `/` read-only, Bubblewrap's deny-only ingress) — and spawns through
+   the same `runner::proc` path, so mxc resolves to Bubblewrap inside the distro. `read-only` and
+   `workspace-write` behave exactly as on the host; `danger-full-access` runs bare, as everywhere.
+
+The setup phase is unconfined **by design** (it must install a toolchain), and every line of it
+lands in the job log — `bg_output` streams it while the first build runs. Auto-background, the
+5-minute foreground cap, denial classification and the escalation ledger all behave as for native
+jobs. **Aborting the job kills the whole tree**: the Windows job object kills `wsl.exe`, whose WSL
+session teardown takes the bootstrap, the cargo build and the confined command (asserted by
+`tests/wsl_job.rs`, along with the confinement itself).
+
+Distro: the default one, or `PIG_WSL_DISTRO=<name>`. Paths with no mapping inside WSL (UNC network
+shares) and paths belonging to a *different* distro than the job's are refused fail-closed, and a
+missing `wsl.exe` fails the start with a hint instead of running anything.
 
 ### No standing grants (per-call convergence)
 

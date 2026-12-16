@@ -217,11 +217,26 @@ isolation.
 ## 6. Unit + smoke tests (cargo)
 
 ```bash
-cargo test                                 # extensions/pig-bg-tasks, single crate: 135 unit tests + 14 smoke tests + 1 Go-client test (150 total)
-rustup target add x86_64-unknown-linux-gnu
-cargo check --target x86_64-unknown-linux-gnu --all-targets   # cross-platform gate (2026-10-25): the
-    # `windows` dep is target-gated + POSIX fallbacks in place; must stay clean
+cargo test                                 # extension crate: unit tests + 14 smoke tests + 1 Go-client test
+(cd core && cargo test)                    # pig-bg-tasks-core: the engine's unit tests (its own workspace)
+# Linux is proven NATIVELY, not by cross-checking from Windows: the `wsl`
+# jobs build the engine inside a real distro (tests/wsl_job.rs), and both
+# crates check clean when cargo itself runs inside WSL:
+wsl -d <distro> -- bash -lc 'cd <repo>/extensions/pig-bg-tasks && cargo check --all-targets'
+wsl -d <distro> -- bash -lc 'cd <repo>/extensions/pig-bg-tasks/core && cargo check --all-targets'
+# The Windows→Linux cross check (rustup target add x86_64-unknown-linux-gnu
+# + cargo check --target x86_64-unknown-linux-gnu --all-targets) used to be
+# this gate; it now dies in openssl-sys, because cross-compiling mxc's
+# native-tls needs a target-matching OpenSSL that no Windows host has. It is
+# no longer a meaningful gate — the native WSL build is strictly stronger.
 ```
+
+Since the extraction of `pig-bg-tasks-core` (the engine — policy, runner,
+bg, link, escalate, classify, wsl — deliberately pig-sdk-free) there are
+two workspaces and both have to be green: `cargo test` in the extension
+directory builds the engine as a path dependency but does NOT run its unit
+tests, and `core/` has its own lock file (the extension's `pig-sdk` is
+unresolvable outside pig's cell build, so the two graphs must stay apart).
 
 The parent-link suite (`link::*`, 17 tests, plus 4 `policy::inherit`
 tests) is part of the unit run: AF_UNIX framing + the single tmp-dir
@@ -244,6 +259,34 @@ one too many. It binds real sockets under the OS temp dir — run it
 unconfined like the rest of §6 (see §7's note). The `bg::dbg` trace test
 tolerates the link tests' concurrent appends to the shared
 `%TEMP%\pi-bg-tasks\bash-calls.jsonl`.
+
+### WSL end-to-end (`tests/wsl_job.rs`)
+
+Three `#[ignore]`d tests drive the REAL `wsl=true` job — `wsl.exe` → the
+generated bootstrap → `pig-wsl-runner` → mxc/Bubblewrap — and skip with a
+notice when the host has no distro:
+
+```bash
+cargo test --test wsl_job -- --ignored --nocapture --test-threads=1
+```
+
+- `wsl_job_confines_the_command_inside_the_distro` — the write root accepts,
+  `/etc` and everything outside the roots refuse (`Read-only file system`),
+  the distro's own temp is writable, the output streams back through the job
+  log, and the runner unlinks its payload;
+- `aborting_a_wsl_job_kills_the_whole_tree` — `Handle::kill` (the Windows job
+  object on `wsl.exe`) must leave nothing behind inside the distro: the
+  marker shell and its distinctive `sleep` are both gone;
+- `the_second_job_of_a_version_runs_the_cached_release_binary` — the setup
+  cost is paid once per extension version: whichever job runs first may build
+  (and publishes into `<configRoot>/cache/pig-bg-tasks/wsl-runner/<distro>/
+  <key>/`), the next one must report `using the cached release runner` and
+  must NOT touch cargo, apt or rustup.
+
+The first run compiles the **release** runner inside the distro (≈2 min on
+the reference machine; apt/rustup run only when the distro is bare, and the
+nested `wsl.exe -u root` package install needs no password). All three tests
+share one mutex, so `--test-threads=1` only keeps the log readable.
 
 ### Go client verification (`tests/go_watch.rs`)
 

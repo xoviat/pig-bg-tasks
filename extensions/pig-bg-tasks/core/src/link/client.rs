@@ -367,6 +367,21 @@ pub fn ask_with_timeout(
     })
 }
 
+/// Map the parent's reply onto the escalation ladder's decision
+/// vocabulary: allow → "Allow once", deny → "Deny" + the user's reason,
+/// cancel → the empty choice `approve` reports as "was cancelled".
+/// Shared with the link tests so both ends agree on the mapping. (Lives on
+/// this side of the extension boundary because `link/server` applies it —
+/// both types are core types.)
+pub fn verdict_decision(out: &AskOutcome) -> crate::escalate::Decision {
+    use crate::escalate::Decision;
+    match out.decision.as_str() {
+        "allow" => Decision { choice: "Allow once".to_string(), reason: String::new() },
+        "deny" => Decision { choice: "Deny".to_string(), reason: out.reason.clone() },
+        _ => Decision::default(), // cancelled: nothing approved
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

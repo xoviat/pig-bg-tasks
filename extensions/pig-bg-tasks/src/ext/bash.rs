@@ -50,6 +50,8 @@ pub fn bash_definition() -> ToolDefinition {
             "Run a bash command. Long-running commands auto-background after the timeout. \
              Set run_in_background=true to start in the background immediately (foreground timeouts \
              above 5 minutes are refused). \
+             Set wsl=true to run the command inside Windows Subsystem for Linux under the same \
+             sandbox policy (Windows hosts only). \
              Use Ctrl+Shift+B or /bg to manually background a running command.\n\n{SANDBOX_NOTE}"
         ),
         json!({
@@ -58,6 +60,7 @@ pub fn bash_definition() -> ToolDefinition {
                 "command": {"type": "string", "description": "Shell command to run"},
                 "timeout": {"type": "number", "description": format!("Timeout in seconds (default: 45). Foreground calls (no run_in_background) are refused above {MAX_FOREGROUND_TIMEOUT_SECS} s (5 minutes) — use run_in_background=true for longer runs. A foreground command past the timeout auto-backgrounds instead of dying.")},
                 "run_in_background": {"type": "boolean", "description": format!("Set to true to run this command in the background immediately. Output is saved to {}/<taskId>.log.", log_dir.display())},
+                "wsl": {"type": "boolean", "description": "Windows only: run this command inside WSL (Windows Subsystem for Linux) under the SAME sandbox policy — mxc applies it inside the distro, so there is still exactly one confinement. First use installs the toolchain and compiles the plugin's WSL runner from source INSIDE the job (that setup counts as part of the job time and dies with the job). Refused on non-Windows hosts."},
                 "description": {"type": "string", "description": "Short description of what this command does"},
                 "sandbox_permissions": {
                     "anyOf": [{"const": "workspace-write"}, {"const": "danger-full-access"}, {"type": "null"}],
@@ -105,6 +108,7 @@ fn bash_execute(ctx: &Context, params: Value) -> ToolResult {
     let cfg = config_for(ctx);
 
     let run_bg = params.get("run_in_background").and_then(Value::as_bool).unwrap_or(false);
+    let wsl = params.get("wsl").and_then(Value::as_bool).unwrap_or(false);
     let desc = params.get("description").and_then(Value::as_str).unwrap_or("").to_string();
     let timeout_ms = params
         .get("timeout")
@@ -121,6 +125,16 @@ fn bash_execute(ctx: &Context, params: Value) -> ToolResult {
             "timeout_ms": timeout_ms, "cwd": cwd
         }));
         return ToolResult::Error(e);
+    }
+
+    // `wsl` is a Windows-host feature — refused BEFORE resolve_call, like the
+    // timeout cap, so a refused call consumes nothing (no ledger entry, no
+    // convergence, no spawn).
+    if wsl && !crate::wsl::supported() {
+        crate::bg::dbg::trace(json!({
+            "phase": "refused", "reason": "wsl_unsupported", "cwd": cwd
+        }));
+        return ToolResult::Error(crate::wsl::unsupported_error());
     }
 
     let rc = match resolve_call(ctx, &params, &cfg, &command) {
@@ -156,11 +170,19 @@ fn bash_execute(ctx: &Context, params: Value) -> ToolResult {
         }
     };
 
-    let spec = match build_spec(&rc.mode, &cwd, &command, &log_path, &converged) {
+    // One confinement, two places: a `wsl` job spawns `wsl.exe` bare and the
+    // policy is applied inside the distro by the plugin's own runner (built
+    // from source in the job); every other job takes the host-side request.
+    let spec = match if wsl {
+        crate::wsl::build_spec(&rc.mode, &cwd, &command, &log_path, &converged, &id)
+    } else {
+        build_spec(&rc.mode, &cwd, &command, &log_path, &converged)
+    } {
         Ok(s) => s,
         Err(e) => {
             crate::bg::dbg::trace(json!({
-                "phase": "refused", "id": id, "mode": rc.mode.as_str(), "cwd": cwd, "err": e
+                "phase": "refused", "id": id, "mode": rc.mode.as_str(), "cwd": cwd,
+                "wsl": wsl, "err": e
             }));
             return ToolResult::Error(e); // fail-closed: confined construction refuses
         }
@@ -169,7 +191,7 @@ fn bash_execute(ctx: &Context, params: Value) -> ToolResult {
         "phase": "start", "id": id, "mode": rc.mode.as_str(),
         "confined": crate::policy::is_confined(rc.mode),
         "epoch": Engine::shared().snapshot().epoch,
-        "shell": spec.argv[0], "bg": run_bg, "cwd": cwd, "log": log_path
+        "shell": spec.argv[0], "bg": run_bg, "wsl": wsl, "cwd": cwd, "log": log_path
     }));
 
     let notes = escalation_notes(&rc);
@@ -180,7 +202,10 @@ fn bash_execute(ctx: &Context, params: Value) -> ToolResult {
             Ok(h) => h,
             Err(e) => {
                 crate::bg::dbg::trace(json!({"phase": "start_error", "id": id, "bg": true, "err": e}));
-                return ToolResult::Error(format!("failed to start background command: {e}"));
+                return ToolResult::Error(format!(
+                    "failed to start background command: {e}{}",
+                    start_hint(wsl)
+                ));
             }
         };
         let job =
@@ -194,7 +219,19 @@ fn bash_execute(ctx: &Context, params: Value) -> ToolResult {
 
     run_foreground(
         ctx, &reg, &port, spec, rc, id, command, log_path, timeout_ms, &cfg, &session_id, &tcid,
+        wsl,
     )
+}
+
+/// Extra context on a failed start: a `wsl` job's spawn IS `wsl.exe`, so a
+/// start failure usually means WSL itself is missing.
+fn start_hint(wsl: bool) -> &'static str {
+    if wsl {
+        " (wsl=true: the spawn is `wsl.exe` — is WSL installed with a registered distro? \
+         check `wsl -l -v`)"
+    } else {
+        ""
+    }
 }
 
 /// Fail-closed gate for the 5-minute foreground timeout cap. Background
@@ -280,12 +317,13 @@ fn run_foreground(
     cfg: &Config,
     session_id: &str,
     tcid: &str,
+    wsl: bool,
 ) -> ToolResult {
     let h = match proc::Handle::start(spec) {
         Ok(h) => h,
         Err(e) => {
             crate::bg::dbg::trace(json!({"phase": "start_error", "id": id, "bg": false, "err": e}));
-            return ToolResult::Error(format!("failed to start command: {e}"));
+            return ToolResult::Error(format!("failed to start command: {e}{}", start_hint(wsl)));
         }
     };
     let handle: Arc<proc::Handle> = Arc::new(h);
@@ -328,7 +366,7 @@ fn run_foreground(
         // Exit?
         if let Some(e) = handle.try_wait() {
             lifecycle::finish_foreground_job(reg, &job, e.clone());
-            outcome = Some(finish_foreground(&rc, &e, &log_path, session_id, cfg));
+            outcome = Some(finish_foreground(&rc, &e, &log_path, session_id, cfg, wsl));
             break;
         }
         // Pause request (manual / steer / timeout)?
@@ -419,6 +457,7 @@ fn finish_foreground(
     log_path: &str,
     session_id: &str,
     _cfg: &Config,
+    wsl: bool,
 ) -> Result<String, String> {
     let mut output =
         output::read_bounded_tail(log_path, crate::bg::OUTPUT_PREVIEW_CHARS as i64);
@@ -426,10 +465,16 @@ fn finish_foreground(
 
     if crate::policy::is_confined(rc.mode) && !e.killed && e.code != 0 && e.code != -1 {
         let code = e.code;
-        // Runner failure first: the command NEVER RAN (init fatal).
-        if let Some(fatal) =
-            crate::classify::runner_failure(Some(code), &output, &crate::classify::WINDOWS_RULES)
-        {
+        // Runner failure first: the command NEVER RAN (init fatal). The rule
+        // set follows the job: a `wsl` job's runner is the in-WSL
+        // `pig-wsl-runner`, whose fail-closed messages differ from the
+        // Windows host runner's cygwin/msys fatals.
+        let rules = if wsl {
+            &crate::classify::WSL_RULES
+        } else {
+            &crate::classify::WINDOWS_RULES
+        };
+        if let Some(fatal) = crate::classify::runner_failure(Some(code), &output, rules) {
             crate::bg::dbg::trace(json!({
                 "phase": "runner_failure", "code": code, "fatal": fatal, "log": log_path
             }));

@@ -39,9 +39,11 @@ const GH_HOST: &str = "github.com";
 static WINCRED_TOKEN: Mutex<Option<Option<String>>> = Mutex::new(None);
 
 /// Serializes the process-global env mutations in tests (shared with the
-/// `bash` gate test — env vars are process-wide).
-#[cfg(test)]
-pub(crate) static ENV_TEST_MU: Mutex<()> = Mutex::new(());
+/// `bash` gate test in the extension crate — env vars are process-wide, and
+/// the test lives on the other side of the crate boundary, so this stays
+/// compiled and public rather than `#[cfg(test)] pub(crate)`).
+#[doc(hidden)]
+pub static ENV_TEST_MU: Mutex<()> = Mutex::new(());
 
 fn g<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())

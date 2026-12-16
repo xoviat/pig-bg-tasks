@@ -1,5 +1,5 @@
-//! pig-bg-tasks Rust extension — single crate (RUST-PLAN §5; collapsed from
-//! a 6-crate workspace for compile speed).
+//! pig-bg-tasks Rust extension — single extension crate (RUST-PLAN §5);
+//! the engine lives in `pig-bg-tasks-core` (see [`pig_bg_tasks_core`]).
 //!
 //! The pig factory: [`new_extension`] builds the combined extension (ONE
 //! composed `bash` tool = bg layer × sandbox layer, plus task tools,
@@ -7,13 +7,13 @@
 //! the entry point (`Extension::run` is called by the host loader — the E7
 //! scaffold pattern: factory only, no `main`).
 
-pub mod bg;
-pub mod classify;
-pub mod escalate;
 pub mod ext;
-pub mod link;
-pub mod policy;
-pub mod runner;
+
+// The engine (policy, runner, bg jobs, link, escalation, classification,
+// wsl) is pig-sdk-free and re-exported here, so every `crate::policy::…`
+// path in the extension layer — and every `pig_bg_tasks::…` path in the
+// tests — keeps resolving to the ONE definition.
+pub use pig_bg_tasks_core::{bg, classify, escalate, link, policy, runner, wsl};
 
 /// The conventional factory entry point.
 pub fn new_extension() -> pig_sdk::Extension {

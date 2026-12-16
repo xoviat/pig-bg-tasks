@@ -167,17 +167,11 @@ fn relay_ui(ctx: &Context, parent: &str, req: &Request) -> Ui {
     }
 }
 
-/// Map the parent's reply onto the escalation ladder's decision
-/// vocabulary: allow → "Allow once", deny → "Deny" + the user's reason,
-/// cancel → the empty choice `approve` reports as "was cancelled".
-/// Shared with the link tests so both ends agree on the mapping.
-pub fn verdict_decision(out: &crate::link::client::AskOutcome) -> Decision {
-    match out.decision.as_str() {
-        "allow" => Decision { choice: "Allow once".to_string(), reason: String::new() },
-        "deny" => Decision { choice: "Deny".to_string(), reason: out.reason.clone() },
-        _ => Decision::default(), // cancelled: nothing approved
-    }
-}
+/// Map the parent's reply onto the escalation ladder's decision vocabulary.
+/// The definition lives on the link side (`link::client::verdict_decision`)
+/// because `link::server` applies it too; re-exported here so the resolve
+/// layer keeps its own path.
+pub use crate::link::client::verdict_decision;
 
 /// A child's ask id: process-unique and short enough to quote back in the
 /// parent's dialog (`ask-<pid>-<32-bit random>`).

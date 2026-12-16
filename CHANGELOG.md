@@ -1,5 +1,53 @@
 # Changelog
 
+## [0.3.8] - 2026-12-16
+
+- **`wsl` parameter on `bash` (Windows)**: `wsl=true` runs the command **inside a WSL distro
+  under the same permission mode**, with exactly one confinement — on the Linux side. The host
+  spawns `wsl.exe … sh <bootstrap>` bare (no Windows-side container; refused fail-closed on a
+  non-Windows host, before `resolve_call`, so a refused call consumes nothing), and the bootstrap
+  is part of the job: its clock (auto-background and the 5-minute cap apply), its log (`bg_output`
+  streams the install/build output), and its kill tree (the Windows job object kills `wsl.exe`,
+  whose WSL session teardown takes the bootstrap, the cargo build and the confined command —
+  asserted by `tests/wsl_job.rs`, ignored-by-default because the first run compiles). The bootstrap
+  installs everything compiling needs as root through a nested `wsl.exe -u root` **only when
+  something is missing** (`build-essential pkg-config libssl-dev curl ca-certificates bubblewrap
+  slirp4netns iptables uidmap`, then rustup minimal when `cargo` is absent) and then a
+  **release** build of `pig-wsl-runner`, published into a **content-addressed cache**: the job
+  carries `sha256(Cargo.toml ‖ Cargo.lock ‖ every src/**/*.rs)` (pig's cell-key idea applied to
+  this binary), and the bootstrap looks for
+  `<configRoot>/cache/pig-bg-tasks/wsl-runner/<distro>/<key>/pig-wsl-runner` **before any
+  toolchain work at all** — a hit execs the cached release binary directly (no apt, no rustup, no
+  cargo), a miss builds, strips and publishes atomically, keeping the newest three keys so an
+  upgraded version evicts the old one. The setup cost is therefore paid **once per extension
+  version, on that version's first job**, and only release binaries run — inside WSL and outside
+  (pig's cell build already produces the release `runner.exe`). The payload is a versioned JSON
+  in `%TEMP%\pi-bg-tasks\wsl\<job>.json` (unlinked by the runner; stale ones swept with the 24 h
+  log window), and the job's variables cross into the distro through `WSLENV=…/u` — WSL forwards
+  only PATH and the variables `WSLENV` names, so the payload path, the runner dir, the cache
+  coordinates and an injected `GH_TOKEN` are listed explicitly. The runner builds the same
+  `ContainerRequest` the host would have built — same mode, same write roots translated to
+  `/mnt/<drive>/…` (`C:\…`, `\\wsl.localhost\<distro>\…` and `\\wsl$\…` map; a UNC share or a path
+  from a different distro than `PIG_WSL_DISTRO` is refused) — and spawns through the same
+  `runner::proc`, so mxc resolves to Bubblewrap. New seam: `runner::request::Target`
+  (`Host` | `Linux`) — POSIX quoting, `/` read-only, Bubblewrap's deny-only ingress (both fields;
+  slirp has no route in), no Windows helper dirs on PATH. New classification rule set
+  `classify::WSL_RULES` so an in-WSL runner failure reads as `SANDBOX_UNAVAILABLE` (command never
+  ran) instead of a command failure; denial signatures are shared, so a Bubblewrap "Read-only file
+  system" arms the denial ledger like any Windows denial. **The package ships sources only** —
+  `package.json` `files` gained `core/{Cargo.toml,Cargo.lock,src}`, and no built artifact is
+  published (the in-WSL build is the distribution).
+- **`pig-bg-tasks-core` extraction**: `bg`, `classify`, `escalate`, `link`, `policy`, `runner` and
+  the new `wsl` module moved out of the extension crate into `extensions/pig-bg-tasks/core` — a
+  pig-sdk-free path dependency, its own workspace (`exclude = ["core"]` so its lock never mixes
+  with the extension's), re-exported at the extension crate root so every `crate::policy::…` path
+  in `ext/` and every `pig_bg_tasks::…` path in the tests still resolves to the one definition.
+  This boundary is what lets the `wsl` jobs compile the engine inside the distro without the staged
+  pig-sdk (which only pig's cell build can resolve). Moved with it: `link::client::verdict_decision`
+  (was `ext::resolve`, called by `link::server` — both types are core types) and
+  `runner::creds::ENV_TEST_MU` (now `pub`, not `#[cfg(test)]`, because the `bash` gate test lives
+  on the other side of the boundary).
+
 ## [0.3.7] - 2026-11-28
 
 - **Foreground timeout cap at 5 minutes**: a `bash` call without `run_in_background` that asks for a

@@ -1,0 +1,46 @@
+[workspace]
+resolver = "2"
+
+[package]
+name = "pig-bg-tasks-core"
+version = "0.3.8"
+edition = "2021"
+license = "MIT"
+description = "Engine behind the pig-bg-tasks extension: policy model, spawn/runner, job registry, link, escalation, classification — deliberately pig-sdk-free so the same code builds inside WSL at job time."
+publish = false
+
+[dependencies]
+serde_json = "1"
+# E9 pin: exact version, no ranges (matches the extension's lock — the
+# WSL build and the cell build must agree on the same mxc).
+mxc-sdk = "=1.1.0"
+getrandom = "0.4"
+dunce = "1"
+# E9 pin: exact version, no ranges (already in the tree via mxc-sdk).
+sha2 = "=0.11.1"
+
+# Windows-only: job-object tree kills + CREATE_NO_WINDOW, plus the AF_UNIX
+# link transport (uds_windows). Everything else (incl. mxc-sdk) builds on any
+# platform: on Unix the confined path goes through mxc's native backend
+# (Bubblewrap on Linux, Seatbelt on macOS) and the bare path kills the whole
+# process group via libc.
+[target.'cfg(windows)'.dependencies]
+# E9 pin: exact version, no ranges.
+uds_windows = "=1.2.1"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+# Unix-only: whole-tree kill for the bare backend (kill(-pgid)).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# The WSL-side runner: built FROM SOURCE inside the distro by the `wsl` job
+# bootstrap (the package ships sources only — no binaries). It is a bin of
+# this crate precisely so it shares the one `request`/`proc` definition with
+# the host instead of reimplementing the policy.
+[[bin]]
+name = "pig-wsl-runner"
+path = "src/bin/pig_wsl_runner.rs"
