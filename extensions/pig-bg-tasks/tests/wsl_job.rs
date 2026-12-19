@@ -95,7 +95,11 @@ fn wsl_job_confines_the_command_inside_the_distro() {
              mkdir -p {ws}/sub && echo written > {ws}/sub/f && echo WRITE_OK; \
              (echo x > /etc/pig_wsl_denied) 2>&1 || echo RO_DENIED_OK; \
              touch {ws}/../../outside_denied 2>&1 || echo OUTSIDE_DENIED_OK; \
-             echo temp_root=$(test -w /tmp && echo yes || echo no)",
+             echo temp_root=$(test -w /tmp && echo yes || echo no); \
+             (echo t >/dev/null) && echo DEVNULL_OK || echo DEVNULL_FAIL; \
+             case \"$HOME\" in /home/*|/root) echo HOME_OK ;; *) echo HOME_BAD=$HOME ;; esac; \
+             command -v cargo >/dev/null && echo CARGO_ON_PATH || echo CARGO_MISSING; \
+             touch \"$HOME/.cargo/.pig-wsl-wtest\" && echo CARGO_RW && rm -f \"$HOME/.cargo/.pig-wsl-wtest\"",
             ws = ws_lnx
         )
     };
@@ -113,6 +117,17 @@ fn wsl_job_confines_the_command_inside_the_distro() {
     assert!(out.contains("RO_DENIED_OK"), "/etc not read-only:\n{out}");
     assert!(out.contains("OUTSIDE_DENIED_OK"), "outside the root not read-only:\n{out}");
     assert!(out.contains("temp_root=yes"), "distro temp must be writable:\n{out}");
+    // The guest contracts: /dev/null writable (no `readonlyPaths: ["/"]`
+    // covering it — mxc#2039), HOME = the distro's real home (mxc defaults
+    // it to the working directory), cargo on PATH (the bootstrap's fast
+    // path used to skip the export) and $HOME/.cargo a write root.
+    assert!(out.contains("DEVNULL_OK"), "/dev/null not writable:\n{out}");
+    assert!(
+        out.contains("HOME_OK") && !out.contains("HOME_BAD"),
+        "HOME must be the distro home, not the cwd:\n{out}"
+    );
+    assert!(out.contains("CARGO_ON_PATH"), "cargo not on the job PATH:\n{out}");
+    assert!(out.contains("CARGO_RW"), "$HOME/.cargo must be a write root:\n{out}");
     assert!(ws.join("sub").join("f").is_file(), "the write root really accepted the file");
     assert!(
         !ws.join("..").join("..").join("outside_denied").exists(),

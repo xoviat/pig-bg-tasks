@@ -139,10 +139,15 @@ pub struct Decision {
     pub reason: String,
 }
 
+/// The approval ask: `(title, options, optional deny-reason prompt)` →
+/// [`Decision`]. Named because the trait object's shape trips clippy's
+/// type-complexity gate.
+pub type Ask = Box<dyn Fn(&str, &[&str], Option<&DenialReasonPrompt>) -> Result<Decision, String> + Send + Sync>;
+
 /// The approval channel: hasUI + one ask (select → optional Deny reason).
 pub struct Ui {
     pub has_ui: bool,
-    pub ask: Box<dyn Fn(&str, &[&str], Option<&DenialReasonPrompt>) -> Result<Decision, String> + Send + Sync>,
+    pub ask: Ask,
 }
 
 impl Ui {

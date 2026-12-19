@@ -46,12 +46,16 @@ pub fn clear_background_hint(port: &dyn SdkPort) {
     }
 }
 
+/// The toast callback a host port provides (`(message, severity)`),
+/// borrowed for the duration of one pause sweep.
+type Notify<'a> = Option<&'a dyn Fn(&str, &str)>;
+
 /// Pause every running foreground command (the bash tool's result already
 /// tells the model what happened; we only toast). Returns false when there
 /// was nothing to pause.
 pub fn background_active_foreground(
     reg: &Registry,
-    notify: Option<&dyn Fn(&str, &str)>,
+    notify: Notify<'_>,
 ) -> bool {
     let slots = reg.take_foreground_slots();
     if slots.is_empty() {
@@ -124,7 +128,7 @@ pub fn format_job_line(job: &Job) -> String {
 pub fn format_job_list(reg: &Registry) -> String {
     let (mut running, terminal_in_map, recent) = reg.snapshot();
     // start time descending (Go's stable-ish selection sort)
-    running.sort_by(|a, b| b.start_time.cmp(&a.start_time));
+    running.sort_by_key(|job| std::cmp::Reverse(job.start_time));
     let mut tail = Vec::with_capacity(terminal_in_map.len() + recent.len());
     tail.extend(terminal_in_map);
     tail.extend(recent);
@@ -200,7 +204,7 @@ mod tests {
         assert!(list.contains("Recent:"), "{list}");
         assert!(list.contains("bash-t ✓ completed exit=0 echo"), "{list}");
         assert!(list.find("Running").unwrap() < list.find("Recent").unwrap());
-        assert!(run.is_terminal() == false);
+        assert!(!run.is_terminal());
     }
 
     #[test]

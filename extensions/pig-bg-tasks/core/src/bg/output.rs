@@ -130,7 +130,7 @@ pub fn read_last_line(path: &str, scan_bytes: i64) -> String {
     }
     let stripped = strip_ansi(&tail);
     for line in stripped
-        .split(|c| c == '\r' || c == '\n')
+        .split(['\r', '\n'])
         .rev()
     {
         let line = line.replace('\t', " ").trim().to_string();

@@ -219,6 +219,8 @@ isolation.
 ```bash
 cargo test                                 # extension crate: unit tests + 14 smoke tests + 1 Go-client test
 (cd core && cargo test)                    # pig-bg-tasks-core: the engine's unit tests (its own workspace)
+cargo clippy --all-targets -- -D warnings               # extension crate: clippy gate (warnings are errors)
+(cd core && cargo clippy --all-targets -- -D warnings)  # pig-bg-tasks-core: clippy gate
 # Linux is proven NATIVELY, not by cross-checking from Windows: the `wsl`
 # jobs build the engine inside a real distro (tests/wsl_job.rs), and both
 # crates check clean when cargo itself runs inside WSL:
@@ -273,7 +275,12 @@ cargo test --test wsl_job -- --ignored --nocapture --test-threads=1
 - `wsl_job_confines_the_command_inside_the_distro` — the write root accepts,
   `/etc` and everything outside the roots refuse (`Read-only file system`),
   the distro's own temp is writable, the output streams back through the job
-  log, and the runner unlinks its payload;
+  log, and the runner unlinks its payload; plus the guest contracts:
+  `/dev/null` is writable (no `readonlyPaths: ["/"]` covering it —
+  microsoft/mxc#2039), `HOME` is the distro's real home (not the working
+  directory mxc's backend defaults to), `cargo` is on the job's PATH (the
+  bootstrap's cache fast path used to skip the export) and `$HOME/.cargo` is
+  a write root (`cargo install/check/build`);
 - `aborting_a_wsl_job_kills_the_whole_tree` — `Handle::kill` (the Windows job
   object on `wsl.exe`) must leave nothing behind inside the distro: the
   marker shell and its distinctive `sleep` are both gone;

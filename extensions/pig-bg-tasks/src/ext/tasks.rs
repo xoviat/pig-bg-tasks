@@ -49,8 +49,8 @@ pub fn bg_list_definition() -> ToolDefinition {
             let reg = Registry::shared();
             reg.set_notifier(port_for(ctx));
             reg.sweep_notified_terminal();
-            lifecycle::render_status_pill(&reg);
-            ToolResult::Text(ui::format_job_list(&reg))
+            lifecycle::render_status_pill(reg);
+            ToolResult::Text(ui::format_job_list(reg))
         },
     );
     def.prompt_snippet = Some("List background tasks and their status".into());
@@ -74,7 +74,7 @@ pub fn bg_output_definition() -> ToolDefinition {
             Ok(j) => {
                 let reg = Registry::shared();
                 reg.latch_terminal(&j);
-                lifecycle::render_status_pill(&reg);
+                lifecycle::render_status_pill(reg);
                 let tail = output::strip_ansi(&output::read_bounded_tail(
                     &j.log_path,
                     crate::bg::TASK_OUTPUT_TAIL_CHARS as i64,
@@ -126,19 +126,19 @@ pub fn bg_stop_definition() -> ToolDefinition {
                 };
                 if j.is_terminal() {
                     reg.latch_terminal(&j);
-                    lifecycle::render_status_pill(&reg);
+                    lifecycle::render_status_pill(reg);
                     write_meta(&mut b);
                     b.push_str(&format!("\nTask {} already {}.", j.id, j.status()));
                     return ToolResult::Text(b);
                 }
                 // Latch BEFORE the kill so the exit handler's notification is
                 // suppressed: a deliberate stop is cleanup the agent knows about.
-                let gone = lifecycle::terminate_job_silently(&reg, &j, &reason);
+                let gone = lifecycle::terminate_job_silently(reg, &j, &reason);
                 // Bounded wait for the actual death so we return the real outcome.
                 let _ = gone.recv_timeout(std::time::Duration::from_secs(
                     crate::bg::KILL_GRACE_SECS + 1,
                 ));
-                lifecycle::render_status_pill(&reg);
+                lifecycle::render_status_pill(reg);
                 write_meta(&mut b);
                 b.push_str(&format!(
                     "\nTask {} stopped (Job-object terminate — whole tree).",

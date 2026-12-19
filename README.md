@@ -51,7 +51,8 @@ PIG_HOME=<scratch-home> pig -ne -e "$(pwd)/extensions/pig-bg-tasks" -p   # piped
 
 # plain cargo — run inside the crate:
 cd extensions/pig-bg-tasks
-cargo test                            # 115 tests: 101 unit + 14 smoke — single crate
+cargo test                            # 17 tests: 2 unit + 14 smoke + 1 Go-client — the engine's ~143 unit tests live in core/
+cargo clippy --all-targets -- -D warnings   # clippy gate: warnings are errors (both crates — see TESTING.md §6)
 cargo check --target x86_64-unknown-linux-gnu --all-targets   # Unix compile gate (rustup target add first)
 ```
 
@@ -149,26 +150,49 @@ On Windows the `bash` tool takes `wsl=true`: the command runs **inside a WSL dis
 same permission mode. There is exactly one confinement, and it is on the Linux side — the host
 spawns `wsl.exe … sh <bootstrap>` **bare**, and the bootstrap is job setup, not policy:
 
-1. **Everything compiling needs is installed inside the job** (so inside the job's clock, its log
-   and its kill tree): `build-essential pkg-config libssl-dev curl ca-certificates bubblewrap
-   slirp4netns iptables uidmap` through a nested `wsl.exe -u root` — only when something is
-   actually missing — then rustup (minimal profile) when `cargo` is absent.
+1. **Everything the job needs is provisioned inside the job** (so inside the job's clock, its log
+   and its kill tree), **before** the cache is consulted: `build-essential pkg-config libssl-dev
+   curl ca-certificates bubblewrap slirp4netns iptables uidmap` through a nested `wsl.exe -u root`
+   — only when something is actually missing — then rustup (minimal profile) when `cargo` is
+   absent, with `$HOME/.cargo/bin` exported onto `PATH`. The guards run first because the release
+   cache is **shared between distros** (it lives under `<configRoot>` on the Windows side): a hit
+   can serve a runnable binary to a distro that has no `bwrap` (confined jobs would fail) and no
+   `cargo` (the job's own `cargo install/check/build` would fail). For **`danger-full-access`**
+   jobs — which run the command unconfined as the distro's user — the bootstrap additionally
+   provisions a **passwordless sudo** (`visudo`-validated `/etc/sudoers.d/pig-wsl-<user>`, installed
+   atomically) when `sudo -n true` fails, so `sudo apt-get install …` works in a job that has no
+   tty to type a password into — no bare `wsl -u root` call ever needed from bash.
 2. **The runner is compiled from source as a release binary** (`cargo build --release`, in
    `extensions/pig-bg-tasks/core`). Nothing binary ships with the package — `npm pack` carries
    sources only, and the build IS the distribution. The cost is **paid once per extension
    version**: the job carries a content hash of `Cargo.toml`, `Cargo.lock` and every
    `src/**/*.rs` (the cell-key idea applied to this binary), and the bootstrap looks for
-   `<configRoot>/cache/pig-bg-tasks/wsl-runner/<distro>/<key>/pig-wsl-runner` **before doing any
-   work at all** — a hit execs the cached release binary directly (no apt, no rustup, no cargo,
-   about a second end to end); a miss installs what compiling needs, builds, strips and publishes
-   into that entry atomically (the cache keeps the newest three keys, so an upgraded version
-   evicts the old one). Only release binaries run, inside WSL and outside — pig's cell build
-   already produces the release `runner.exe` on the host side.
+   `<configRoot>/cache/pig-bg-tasks/wsl-runner/<distro>/<key>/pig-wsl-runner` **before any build
+   work** — a hit execs the cached release binary directly (no compile, about a second end to end
+   after the dependency guards); a miss builds, strips and publishes into that entry atomically
+   (the cache keeps the newest three keys, so an upgraded version evicts the old one). Only release
+   binaries run, inside WSL and outside — pig's cell build already produces the release
+   `runner.exe` on the host side.
 3. **The runner applies the same policy**: it builds the very same `ContainerRequest` the host
    would have built — same mode, same write roots translated to `/mnt/<drive>/…`, `Target::Linux`
-   (POSIX `/bin/sh -c` quoting, `/` read-only, Bubblewrap's deny-only ingress) — and spawns through
-   the same `runner::proc` path, so mxc resolves to Bubblewrap inside the distro. `read-only` and
+   (POSIX `/bin/sh -c` quoting, Bubblewrap's deny-only ingress) — and spawns through the same
+   `runner::proc` path, so mxc resolves to Bubblewrap inside the distro. `read-only` and
    `workspace-write` behave exactly as on the host; `danger-full-access` runs bare, as everywhere.
+   Two guest-side contracts make the tools work under that confinement:
+   - **`HOME` and `PATH` are explicit in the request** — mxc's Bubblewrap backend defaults `HOME`
+     to the *working directory* and clears everything else (`--clearenv`), so the runner supplies
+     the distro's real home (from `HOME` or `/etc/passwd`), a `PATH` carrying `$HOME/.cargo/bin`,
+     the identity (`USER`/`LOGNAME`), `LANG`, `WSL_DISTRO_NAME` and the injected `GH_TOKEN`.
+   - **The distro-side write roots mirror the host's defaults**: alongside workspace, host temp
+     and `/tmp`, workspace-write grants `$HOME/.cargo`, `$HOME/.rustup` (created on demand) and
+     `$HOME/go` when present — the host's `default_extra_writable_dirs()` can only name *Windows*
+     home paths, and without these `cargo install/check/build` hits a read-only `$HOME`.
+   - **The guest's read-only roots are an explicit broad-read list, never `/`**
+     (`runner::request::LINUX_GUEST_READONLY_ROOTS`): a `readonlyPaths: ["/"]` entry is emitted
+     after mxc's standard virtual filesystems and covers the sandbox's writable `/dev`, breaking
+     every `2>/dev/null` with `Permission denied` (microsoft/mxc#2039). The runner then drops
+     entries the invoking user cannot read (`/root` under mode 700) or that this distro lacks —
+     mxc refuses a grant it cannot delegate — narrowing fail-safe to what is really readable.
 
 The setup phase is unconfined **by design** (it must install a toolchain), and every line of it
 lands in the job log — `bg_output` streams it while the first build runs. Auto-background, the

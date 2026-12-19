@@ -253,6 +253,12 @@ struct RegInner {
     notifier: Option<Arc<dyn SdkPort>>,
 }
 
+/// `(running, terminal-still-in-map, recent ring)` — what
+/// [`Registry::snapshot`] returns (map order, like the reference's
+/// iteration). A named type because the triple is wide enough to trip
+/// clippy's type-complexity gate.
+pub type Snapshot = (Vec<Arc<Job>>, Vec<Arc<Job>>, Vec<Arc<Job>>);
+
 /// The single source of truth. Cheap to clone (`Clone` shares the state) so
 /// watcher threads can hold their own handle to the same registry.
 #[derive(Clone)]
@@ -463,7 +469,7 @@ impl Registry {
 
     /// (running, terminal-still-in-map, recent ring) — map order, like the
     /// reference's iteration.
-    pub fn snapshot(&self) -> (Vec<Arc<Job>>, Vec<Arc<Job>>, Vec<Arc<Job>>) {
+    pub fn snapshot(&self) -> Snapshot {
         let g = self.lock();
         let mut running = Vec::new();
         let mut terminal_in_map = Vec::new();

@@ -95,18 +95,55 @@ pub enum Target {
     /// agent-helper PATH prepend, and — on a Linux host — Bubblewrap's
     /// deny-only ingress.
     Host,
-    /// A Linux guest (today: inside WSL): POSIX `/bin/sh -c` quoting, `/` as
-    /// the read-only root, deny-only ingress (Bubblewrap refuses any
-    /// inbound-accepting posture), and no host-side helper PATH prepend
-    /// (those directories are Windows paths).
+    /// A Linux guest (today: inside WSL): POSIX `/bin/sh -c` quoting, the
+    /// explicit [`LINUX_GUEST_READONLY_ROOTS`] (never `/` — a policy mount
+    /// at the root covers the sandbox's writable `/dev`, mxc#2039),
+    /// deny-only ingress (Bubblewrap refuses any inbound-accepting
+    /// posture), and no host-side helper PATH prepend (those directories
+    /// are Windows paths).
     Linux,
 }
 
-/// Read-only root for a target: [`READONLY_ROOT`] here, `/` in a Linux guest.
-pub fn readonly_root(target: Target) -> &'static str {
+/// The Linux guest's broad-read roots — the `Target::Linux` counterpart of
+/// [`READONLY_ROOT`], minus `/` itself: mxc's Bubblewrap backend emits
+/// policy mounts after its standard virtual filesystems, so a
+/// `readonlyPaths: ["/"]` entry re-binds the root over the sandbox's
+/// writable `/dev` and every write to `/dev/null` fails with
+/// `Permission denied` (microsoft/mxc#2039).
+///
+/// The backend's deny-by-default baseline already covers `/bin`, `/sbin`,
+/// `/lib*`, `/usr/{bin,sbin,lib*,libexec,share}` and `/etc` (plus the DNS
+/// stub-resolver dirs); this list adds the rest of the tree a workload
+/// legitimately reads, keeping the broad READ the old `readonlyPaths:
+/// ["/"]` granted. Deny-by-default means anything NOT listed is invisible
+/// — a new entry belongs here whenever a read outside them shows up.
+///
+/// The list is a maximum, not a promise: the runner drops entries the
+/// invoking user cannot actually read (`/root` under mode 700 for a normal
+/// user) or that do not exist on this distro, because mxc refuses a grant
+/// it cannot delegate to the sandbox.
+pub const LINUX_GUEST_READONLY_ROOTS: &[&str] = &[
+    "/home",
+    "/boot",
+    "/media",
+    "/mnt",
+    "/opt",
+    "/root",
+    "/run",
+    "/srv",
+    "/snap",
+    "/sys",
+    "/usr/local",
+    "/var",
+];
+
+/// The read-only roots a request gets for `target`: the broad host root on
+/// this host ([`READONLY_ROOT`]), the explicit guest list in a Linux guest
+/// ([`LINUX_GUEST_READONLY_ROOTS`]).
+pub fn readonly_roots(target: Target) -> Vec<&'static str> {
     match target {
-        Target::Host => READONLY_ROOT,
-        Target::Linux => "/",
+        Target::Host => vec![READONLY_ROOT],
+        Target::Linux => LINUX_GUEST_READONLY_ROOTS.to_vec(),
     }
 }
 
@@ -123,8 +160,8 @@ pub fn build_request(
 
 /// Build the confined spawn request for `argv` under `target`'s rules.
 ///
-/// - filesystem: `write_roots` read-write + the target's read-only root
-///   (E4/E5 rule);
+/// - filesystem: `write_roots` read-write + the target's read-only roots
+///   ([`readonly_roots`]; E4/E5 rule);
 /// - network: always allowed (README product posture — srt-win parity),
 ///   except that a Linux guest takes Bubblewrap's deny-only ingress;
 /// - UI: enabled (`ui.disable=false`) — cmd/powershell/brush console init
@@ -147,7 +184,7 @@ pub fn build_request_for(
     req.containment = Containment::Process;
     req.filesystem = Some(FilesystemPolicy {
         readwrite_paths: write_roots.to_vec(),
-        readonly_paths: vec![readonly_root(target).to_string()],
+        readonly_paths: readonly_roots(target).iter().map(|r| (*r).to_string()).collect(),
         denied_paths: vec![],
         clear_policy_on_exit: Some(true),
     });
@@ -281,8 +318,7 @@ fn quote_arg_posix(a: &str) -> String {
 }
 
 fn quote_arg(a: &str) -> String {
-    let needs_quotes = a.is_empty()
-        || a.contains(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '"'));
+    let needs_quotes = a.is_empty() || a.contains([' ', '\t', '\n', '\r', '"']);
     if !needs_quotes {
         return a.to_string();
     }
@@ -438,7 +474,19 @@ mod tests {
         );
         assert_eq!(req.working_directory.as_deref(), Some("/mnt/c/ws"));
         let fs = req.filesystem.expect("fs");
-        assert_eq!(fs.readonly_paths, vec!["/".to_string()]);
+        assert_eq!(
+            fs.readonly_paths,
+            LINUX_GUEST_READONLY_ROOTS
+                .iter()
+                .map(|r| (*r).to_string())
+                .collect::<Vec<_>>(),
+            "the guest gets the explicit broad-read list, never /"
+        );
+        assert!(
+            !fs.readonly_paths.iter().any(|r| r == "/"),
+            "a policy mount at / would cover the sandbox's writable /dev (mxc#2039): {:?}",
+            fs.readonly_paths
+        );
         assert_eq!(fs.readwrite_paths, roots);
         let net = req.network.expect("net");
         assert_eq!(net.egress.unwrap().default, Some(NetworkAction::Allow));

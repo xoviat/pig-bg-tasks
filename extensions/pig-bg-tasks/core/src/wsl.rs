@@ -17,8 +17,9 @@
 //!
 //! Distro selection: `PIG_WSL_DISTRO` names one (`wsl.exe -d <name>`),
 //! otherwise the default distro. Inside the distro the bootstrap re-enters
-//! `wsl.exe -u root` for the package install, because the default user
-//! normally has a passworded sudo.
+//! `wsl.exe -u root` for the package install and for provisioning the
+//! passwordless sudo a `danger-full-access` job needs (the default user
+//! normally has a passworded sudo, and a job has no tty to answer it).
 
 use std::path::{Path, PathBuf};
 
@@ -379,12 +380,15 @@ fn write_bootstrap() -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// The script `wsl.exe` runs inside the distro — install what compiling
-/// needs, compile the runner unless the cache is fresh, hand over. Runs
-/// unconfined by design (see the module doc); every line of its output lands
-/// in the job log. The package list comes from [`APT_PACKAGES`] (one
-/// definition — the script is a template, so the install list cannot drift
-/// from what the docs and tests claim).
+/// The script `wsl.exe` runs inside the distro — verify/provision what the
+/// job needs (runtime deps, passwordless sudo for danger-full-access jobs,
+/// cargo on PATH), compile the runner unless the cache is fresh, hand over.
+/// The dependency guards run BEFORE the cache fast path: the cache is
+/// shared between distros, so a hit can serve a binary to a distro that
+/// has none of the runtime. Runs unconfined by design (see the module doc);
+/// every line of its output lands in the job log. The package list comes
+/// from [`APT_PACKAGES`] (one definition — the script is a template, so the
+/// install list cannot drift from what the docs and tests claim).
 pub fn bootstrap_script() -> String {
     BOOTSTRAP.replace("@APT_PACKAGES@", APT_PACKAGES)
 }
@@ -403,10 +407,95 @@ set -eu
 : "${PIG_WSL_PAYLOAD:?pig-wsl: PIG_WSL_PAYLOAD is not set}"
 PAYLOAD=$PIG_WSL_PAYLOAD
 
-# 0. Fast path — the cached RELEASE binary for exactly these sources in this
-#    distro (content-addressed: one key per extension version). A hit pays
-#    NOTHING: no apt, no rustup, no cargo. The setup cost is paid once, on
-#    the version's first job; every later job execs the release build.
+if command -v wsl.exe >/dev/null 2>&1; then
+  WSL_EXE=wsl.exe
+else
+  WSL_EXE=/mnt/c/Windows/System32/wsl.exe
+fi
+
+# Root shell in the SAME distro: the default user's sudo needs a password,
+# while `wsl -u root` does not. Used for the package install and the
+# sudoers provisioning below.
+if [ -n "${WSL_DISTRO_NAME:-}" ]; then
+  as_root() { "$WSL_EXE" -d "$WSL_DISTRO_NAME" -u root -- "$@"; }
+else
+  as_root() { "$WSL_EXE" -u root -- "$@"; }
+fi
+
+# 0. Dependency guards — BEFORE the fast path. The content-addressed cache
+#    lives on the Windows side and is SHARED between distros, so a cache hit
+#    can hand this distro a runnable binary while it has none of the runtime
+#    the job itself needs: mxc's Bubblewrap backend (bwrap, slirp4netns,
+#    iptables, uidmap) for any confined mode, and cargo for the command the
+#    caller is about to run (`cargo install/check/build`). The fast path
+#    below skips every later step, so the guards have to precede it. Each
+#    check costs milliseconds; an install runs only when something is
+#    actually missing.
+
+# 0a. Everything compiling needs, plus mxc's Bubblewrap runtime.
+if ! command -v cc >/dev/null 2>&1 \
+ || ! command -v bwrap >/dev/null 2>&1 \
+ || ! command -v slirp4netns >/dev/null 2>&1 \
+ || ! command -v iptables >/dev/null 2>&1 \
+ || ! pkg-config --exists openssl 2>/dev/null; then
+  echo "[pig-wsl] installing the build toolchain and mxc runtime deps (root)..."
+  as_root sh -c 'export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq @APT_PACKAGES@'
+fi
+
+# 0b. Passwordless sudo for the invoking user — ONLY for danger-full-access
+#     jobs, which run the command unconfined as this user: `sudo apt-get
+#     install` must work without a password that can never arrive (a job has
+#     no tty, and a distro's default user has a passworded sudo). The live
+#     `sudo -n true` probe makes this idempotent and self-healing — no
+#     marker file to go stale. The grant is built HERE (a native shell may
+#     quote freely) and only a plain, quote-free `install` crosses the
+#     nested `wsl.exe` transport: a MULTI-LINE `sh -c` script rides through
+#     wsl.exe with its double quotes turned literal and its trailing
+#     arguments dropped, so every inner command must be one line of bare
+#     tokens (paths here are mktemp/sanitized — no spaces). sudoers.d names
+#     may not contain `.` or `~`; the username is already restricted to
+#     [A-Za-z0-9_-] above.
+PIG_SUDO_USER=$(id -un | tr -cd 'A-Za-z0-9_-')
+if grep -q '"mode": "danger-full-access"' "$PAYLOAD" \
+  && [ -n "$PIG_SUDO_USER" ] \
+  && command -v sudo >/dev/null 2>&1 \
+  && ! sudo -n true 2>/dev/null; then
+  echo "[pig-wsl] provisioning passwordless sudo for $PIG_SUDO_USER (danger-full-access)..."
+  PIG_SUDOERS_TMP=$(mktemp /tmp/pig-wsl-sudoers.XXXXXX)
+  printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$PIG_SUDO_USER" > "$PIG_SUDOERS_TMP"
+  chmod 0440 "$PIG_SUDOERS_TMP"
+  if as_root visudo -cf "$PIG_SUDOERS_TMP" >/dev/null 2>&1 \
+    && as_root install -m 0440 "$PIG_SUDOERS_TMP" "/etc/sudoers.d/pig-wsl-$PIG_SUDO_USER"; then
+    :
+  else
+    echo "[pig-wsl] warning: could not provision passwordless sudo — sudo/apt in this job will fail" >&2
+  fi
+  rm -f "$PIG_SUDOERS_TMP"
+fi
+
+# 0c. Rust — cargo must be on the JOB's PATH (the command the caller is
+#     about to run may be `cargo install/check/build`), not merely present
+#     for the runner build below. The check looks at the LINUX cargo first:
+#     the distro's converted Windows PATH also carries ~/.cargo/bin, but
+#     only cargo.EXE lives there, and `command -v cargo` must not be
+#     satisfied by it (nor should every job re-run rustup).
+if [ ! -x "$HOME/.cargo/bin/cargo" ] && ! command -v cargo >/dev/null 2>&1; then
+  echo "[pig-wsl] installing Rust (rustup, minimal profile)..."
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path \
+    || echo "[pig-wsl] warning: rustup install failed — cargo will be unavailable in this job" >&2
+fi
+if [ -f "$HOME/.cargo/env" ]; then
+  # shellcheck disable=SC1091
+  . "$HOME/.cargo/env"
+fi
+export PATH="$HOME/.cargo/bin:$PATH"
+
+# 1. Fast path — the cached RELEASE binary for exactly these sources in this
+#    distro (content-addressed: one key per extension version). A hit skips
+#    ONLY the runner build: the guards above (runtime deps, sudo, cargo on
+#    PATH) still ran, because the shared cache can serve a binary to a
+#    distro that has none of them. The BUILD cost is paid once, on the
+#    version's first job; every later job execs the release build.
 #    `--version` is the liveness smoke: a binary this distro can no longer
 #    run (a glibc bump, a half-copied file) falls through to a rebuild.
 if [ -n "${PIG_WSL_CACHE_BASE:-}" ] && [ -n "${PIG_WSL_CACHE_KEY:-}" ] && [ -n "${WSL_DISTRO_NAME:-}" ]; then
@@ -418,52 +507,7 @@ if [ -n "${PIG_WSL_CACHE_BASE:-}" ] && [ -n "${PIG_WSL_CACHE_KEY:-}" ] && [ -n "
   fi
 fi
 
-if command -v wsl.exe >/dev/null 2>&1; then
-  WSL_EXE=wsl.exe
-else
-  WSL_EXE=/mnt/c/Windows/System32/wsl.exe
-fi
-
-# Root shell in the SAME distro: the default user's sudo needs a password,
-# while `wsl -u root` does not. Used only for the package install.
-if [ -n "${WSL_DISTRO_NAME:-}" ]; then
-  as_root() { "$WSL_EXE" -d "$WSL_DISTRO_NAME" -u root -- "$@"; }
-else
-  as_root() { "$WSL_EXE" -u root -- "$@"; }
-fi
-
-# 1. Everything compiling needs, plus mxc's Bubblewrap runtime — only when
-#    something is actually missing (an apt transaction otherwise costs seconds
-#    on every job).
-if ! command -v cc >/dev/null 2>&1 \
- || ! command -v bwrap >/dev/null 2>&1 \
- || ! command -v slirp4netns >/dev/null 2>&1 \
- || ! command -v iptables >/dev/null 2>&1 \
- || ! pkg-config --exists openssl 2>/dev/null; then
-  echo "[pig-wsl] installing the build toolchain and mxc runtime deps (root)..."
-  as_root sh -c 'export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq @APT_PACKAGES@'
-fi
-
-# 2. Rust (rustup into the invoking user's home, minimal profile, no PATH
-#    rewriting — we export it ourselves below). The check looks at the
-#    LINUX cargo first: the distro's converted Windows PATH also carries
-#    ~/.cargo/bin, but only cargo.EXE lives there, and `command -v cargo`
-#    must not be satisfied by it (nor should every job re-run rustup).
-if [ ! -x "$HOME/.cargo/bin/cargo" ] && ! command -v cargo >/dev/null 2>&1; then
-  echo "[pig-wsl] installing Rust (rustup, minimal profile)..."
-  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
-fi
-if [ -f "$HOME/.cargo/env" ]; then
-  # shellcheck disable=SC1091
-  . "$HOME/.cargo/env"
-fi
-export PATH="$HOME/.cargo/bin:$PATH"
-command -v cargo >/dev/null 2>&1 || {
-  echo "[pig-wsl] cargo is unavailable after the rustup install" >&2
-  exit 1
-}
-
-# 3. Compile the RELEASE runner from source. No binaries ship with the
+# 2. Compile the RELEASE runner from source. No binaries ship with the
 #    package — this IS the distribution. Two caches: cargo's own
 #    incremental build (a changed source recompiles in place) and the
 #    content-addressed publish below (what later jobs actually run).
@@ -471,6 +515,10 @@ command -v cargo >/dev/null 2>&1 || {
 #    subdirectory: the source tree is shared with Windows, whose cargo
 #    also writes target/….
 cd "$PIG_WSL_RUNNER_DIR"
+command -v cargo >/dev/null 2>&1 || {
+  echo "[pig-wsl] cargo is unavailable and the runner cache missed — cannot build the runner" >&2
+  exit 1
+}
 if touch .pig-wsl-write-test 2>/dev/null; then
   rm -f .pig-wsl-write-test
   TARGET_DIR=target
@@ -493,7 +541,7 @@ if [ ! -x "$BIN" ] || [ "$(cat "$KEY_FILE" 2>/dev/null)" != "${PIG_WSL_CACHE_KEY
 fi
 [ -x "$BIN" ] || { echo "[pig-wsl] the build did not produce $BIN" >&2; exit 1; }
 
-# 4. Publish into the content-addressed cache — stripped (symbols are pure
+# 3. Publish into the content-addressed cache — stripped (symbols are pure
 #    weight for a binary we only exec) and written atomically, so a
 #    concurrent job sees either the old entry or the complete new one. Both
 #    `strip` and `cp` drop the exec bit on this filesystem, and a
@@ -518,7 +566,7 @@ if [ -n "${PIG_WSL_CACHE_BASE:-}" ] && [ -n "${PIG_WSL_CACHE_KEY:-}" ] && [ -n "
   fi
 fi
 
-# 5. Hand over: the runner reads the payload, unlinks it, and applies the
+# 4. Hand over: the runner reads the payload, unlinks it, and applies the
 #    policy (mxc → Bubblewrap) around the command.
 unset PIG_WSL_PAYLOAD PIG_WSL_RUNNER_DIR PIG_WSL_CACHE_BASE PIG_WSL_CACHE_KEY
 exec "$BIN" "$PAYLOAD"
@@ -572,23 +620,42 @@ mod tests {
     #[test]
     fn bootstrap_installs_builds_and_hands_over() {
         let s = bootstrap_script();
-        // fast path first: the content-addressed release cache must be
-        // consulted BEFORE any toolchain work (the setup cost is paid once
-        // per extension version, on that version's first job)
-        let fast = s.find("# 0. Fast path").expect("cache fast path first");
+        // Dependency guards come BEFORE the fast path: the release cache is
+        // shared between distros, so a hit may serve a binary to a distro
+        // with no bwrap (confined jobs would fail) and no cargo (the job's
+        // own `cargo install/check/build` would fail). Only the runner BUILD
+        // is skipped by a hit.
         let apt = s.find("apt-get install").expect("apt step");
-        assert!(fast < apt, "the cache hit must precede every install");
+        let sudo_guard = s.find("sudo -n true").expect("sudo guard");
+        let rust = s.find("rustup.rs").expect("rust step");
+        let path_export = s
+            .find(r#"export PATH="$HOME/.cargo/bin:$PATH""#)
+            .expect("cargo PATH export");
+        let fast = s.find("# 1. Fast path").expect("cache fast path");
+        let build = s
+            .find("cargo build --release --bin pig-wsl-runner")
+            .expect("runner build");
+        assert!(apt < fast && sudo_guard < fast && rust < fast && path_export < fast,
+            "every dependency guard must run before the cache fast path: {apt} {sudo_guard} {rust} {path_export} vs {fast}");
+        assert!(fast < build, "a cache hit must skip only the runner build");
         assert!(s.contains("PIG_WSL_CACHE_BASE"), "{s}");
         assert!(s.contains("--version"), "a cache hit is smoke-tested: {s}");
         // installs everything compiling needs (as root, only when missing)
         assert!(s.contains("apt-get install"), "{s}");
         assert!(s.contains("-u root"), "{s}");
-        // installs rust when cargo is absent
-        assert!(s.contains("rustup.rs"), "{s}");
+        // installs rust when cargo is absent, and puts cargo on the JOB's PATH
+        // (the cache fast path execs before any later export could happen)
         assert!(s.contains(r#"[ ! -x "$HOME/.cargo/bin/cargo" ]"#), "{s}");
+        assert!(path_export < fast, "cargo must be on PATH before the fast-path exec: {s}");
+        // danger-full-access jobs get a working passwordless sudo (no tty in
+        // a job): live probe, root-provisioned, visudo-validated, mode-gated
+        assert!(s.contains("\"mode\": \"danger-full-access\""),
+            "sudo provisioning is gated on the danger payload: {s}");
+        assert!(s.contains("NOPASSWD:ALL"), "{s}");
+        assert!(s.contains("visudo -cf"), "the grant is validated before install: {s}");
+        assert!(s.contains("/etc/sudoers.d/pig-wsl-"), "{s}");
         // RELEASE binary, from source, freshness keyed on the CONTENT key
         // (not mtimes), published atomically, exec bit restored on both sides
-        assert!(s.contains("cargo build --release --bin pig-wsl-runner"), "{s}");
         assert!(s.contains(".pig-wsl-key"), "freshness is content-keyed: {s}");
         assert!(!s.contains("-newer"), "mtime freshness cannot disagree with the content key: {s}");
         assert!(s.contains("pig-wsl-runner.tmp.$$"), "atomic publish: {s}");

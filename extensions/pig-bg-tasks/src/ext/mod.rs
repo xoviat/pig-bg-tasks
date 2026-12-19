@@ -271,7 +271,7 @@ pub fn build() -> Extension {
             temp: std::env::temp_dir().to_string_lossy().into_owned(),
             extras: cfg.extra_writable_dirs,
         });
-        crate::bg::lifecycle::render_status_pill(&reg);
+        crate::bg::lifecycle::render_status_pill(reg);
         // Diagnostic marker: the start handler ran to completion. If this
         // extension's runner later dies without a `session_shutdown`, this
         // line is the last thing it wrote and bounds the death window.
@@ -297,7 +297,7 @@ pub fn build() -> Extension {
         // (running) as the comment and CONVERGENCE.md's contract require.
         let (running, _terminal, _recent) = reg.snapshot();
         for j in running {
-            crate::bg::lifecycle::terminate_job_silently(&reg, &j, "session_shutdown");
+            crate::bg::lifecycle::terminate_job_silently(reg, &j, "session_shutdown");
         }
         if let Ok(id) = ctx.get_session_id() {
             if !id.is_empty() {

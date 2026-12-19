@@ -160,10 +160,22 @@ impl Handle {
     }
 
     fn start_bare(spec: Spec) -> Result<Handle, String> {
-        // fd-direct: one create/truncate handle for the child's stdout, a
-        // duplicate (shared file position, Go parity) for stderr.
+        // fd-direct: one create/truncate handle for the child's stdout, and
+        // a SEPARATE append handle for stderr. The original shape (a dup of
+        // the stdout handle, "shared file position, Go parity") only holds
+        // while the child writes straight through the inherited handle:
+        // `wsl.exe` does not — it writes its two streams from independent
+        // positions, and the second stream then overwrote the log from
+        // offset 0 (observed: the wsl bootstrap's banner eaten by the
+        // runner's first stderr line, the cache-hit test failing on the
+        // missing banner). Append writes always land at the current end, so
+        // no writer can clobber another's bytes regardless of the child.
         let out = File::create(&spec.log_path).map_err(|e| format!("proc: open log: {e}"))?;
-        let err = out.try_clone().map_err(|e| format!("proc: dup log: {e}"))?;
+        let err = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&spec.log_path)
+            .map_err(|e| format!("proc: open log (stderr): {e}"))?;
 
         let mut cmd = Command::new(&spec.argv[0]);
         cmd.args(&spec.argv[1..])

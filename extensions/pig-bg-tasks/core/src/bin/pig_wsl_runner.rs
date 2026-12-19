@@ -143,14 +143,37 @@ fn run(job: &Job) -> i32 {
     };
     let argv = vec![shell, "-c".to_string(), job.command.clone()];
 
+    // Both spawn paths get the same explicit environment (see `child_env`):
+    // the bare path layers it over the inherited one, the confined path
+    // carries it into the request (mxc clears everything else).
+    let env = child_env();
+
     let request = if policy::is_confined(mode) {
-        Some(request::build_request_for(
-            Target::Linux,
-            &argv,
-            &job.cwd,
-            &[],
-            &roots,
-        ))
+        let mut req = request::build_request_for(Target::Linux, &argv, &job.cwd, &env, &roots);
+        // mxc refuses a grant the invoking user cannot read ("the invoking
+        // user does not have read access, so it cannot be delegated to the
+        // sandbox") — `/root` under mode 700 for a normal user is the common
+        // one — and such a path could not be read from the sandbox either.
+        // Absent paths are dropped for the same reason: a strict `--ro-bind`
+        // of a missing source would fail the spawn. The deny-by-default
+        // baseline still covers the system dirs, so nothing readable is
+        // lost by narrowing here.
+        if let Some(fs) = req.filesystem.as_mut() {
+            let dropped: Vec<String> = fs
+                .readonly_paths
+                .iter()
+                .filter(|p| std::fs::read_dir(p).is_err())
+                .cloned()
+                .collect();
+            if !dropped.is_empty() {
+                eprintln!(
+                    "[pig-wsl] dropping read-only roots the invoking user cannot read (or that do not exist): {}",
+                    dropped.join(" ")
+                );
+                fs.readonly_paths.retain(|p| std::fs::read_dir(p).is_ok());
+            }
+        }
+        Some(req)
     } else {
         None // danger-full-access: bare, exactly as on the host
     };
@@ -162,7 +185,7 @@ fn run(job: &Job) -> i32 {
     let spec = Spec {
         argv,
         cwd: job.cwd.clone(),
-        env_extra: Vec::new(), // the job's env (GH_TOKEN, PATH, …) inherits
+        env_extra: env,
         log_path: log_path.clone(),
         request,
     };
@@ -199,6 +222,14 @@ fn run(job: &Job) -> i32 {
 /// (workspace, host temp, extras — all translated) plus this distro's own
 /// temp, which is the WSL-side analogue of the host `%TEMP%` the policy
 /// always grants.
+///
+/// For workspace-write the distro-side analogues of the host's default
+/// extras ([`policy::config::default_extra_writable_dirs`]) are added too:
+/// the host's list can only name WINDOWS home paths (`C:\Users\…\.cargo`
+/// → `/mnt/c/…`), which is not where this distro's cargo writes — without
+/// them `cargo install/check/build` hits a read-only `$HOME` (the policy
+/// grants broad READ of `/home`, not write). They are created here (the
+/// runner is still unconfined) so the rw bind always has a source.
 fn write_roots(mode: Mode, host_roots: &[String]) -> Vec<String> {
     if mode != Mode::WorkspaceWrite {
         return Vec::new(); // read-only / danger: no roots (parity)
@@ -208,7 +239,96 @@ fn write_roots(mode: Mode, host_roots: &[String]) -> Vec<String> {
     if !out.iter().any(|r| r == &tmp) {
         out.push(tmp);
     }
+    if let Some(home) = linux_home() {
+        for sub in [".cargo", ".rustup", "go"] {
+            let path = format!("{home}/{sub}");
+            // Parity with the host list: only existing candidates count
+            // (`go` is skipped unless it is there); .cargo/.rustup are
+            // created so a fresh distro can still be written into.
+            if sub == "go" && !std::path::Path::new(&path).is_dir() {
+                continue;
+            }
+            let _ = std::fs::create_dir_all(&path);
+            if !out.iter().any(|r| r == &path) {
+                out.push(path);
+            }
+        }
+    }
     out
+}
+
+/// The environment the command gets — for BOTH spawn paths (the bare path
+/// layers it over the inherited env; the confined path carries it in the
+/// request).
+///
+/// mxc's Linux backend starts from a cleared environment (`--clearenv`) and
+/// layers only the request's entries over its own defaults — and its `HOME`
+/// default is the *working directory*, which would point cargo at the
+/// workspace (`$HOME/.cargo/env: No such file`, registry writes landing in
+/// the repo). The host's confined spawns inherit the process env; the guest
+/// has to carry its own: the distro's real HOME, PATH with the rustup bin
+/// dir (the bootstrap's cache fast path execs before any PATH export could
+/// matter), the identity, and the credential the host injects for
+/// workspace-write (GH_TOKEN rides WSLENV into this process).
+fn child_env() -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let home = linux_home();
+    if let Some(home) = home.as_deref() {
+        out.push(("HOME".to_string(), home.to_string()));
+    }
+    if let Ok(path) = std::env::var("PATH") {
+        let cargo_bin = home
+            .as_deref()
+            .map(|h| format!("{h}/.cargo/bin"));
+        let path = match cargo_bin {
+            Some(bin)
+                if std::path::Path::new(&bin).is_dir()
+                    && !path.split(':').any(|p| p == bin) =>
+            {
+                format!("{bin}:{path}")
+            }
+            _ => path,
+        };
+        out.push(("PATH".to_string(), path));
+    }
+    for key in ["USER", "LOGNAME", "LANG", "WSL_DISTRO_NAME", "GH_TOKEN"] {
+        if let Ok(v) = std::env::var(key) {
+            if !v.is_empty() {
+                out.push((key.to_string(), v));
+            }
+        }
+    }
+    out
+}
+
+/// The distro's real home for this user: `HOME` when it is a plausible
+/// Linux path (the bootstrap inherits it from the distro), else the invoking
+/// user's entry in `/etc/passwd`. `None` only if both fail — the caller then
+/// leaves `HOME` to the backend's default rather than inventing one.
+fn linux_home() -> Option<String> {
+    if let Ok(home) = std::env::var("HOME") {
+        if home.starts_with('/') && std::path::Path::new(&home).is_dir() {
+            return Some(home);
+        }
+    }
+    let user = std::env::var("USER").ok()?;
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    passwd_home(&user, &passwd)
+}
+
+/// `user`'s home field from `/etc/passwd` text (the fallback path of
+/// [`linux_home`]; split out so it is testable without the live env).
+fn passwd_home(user: &str, passwd: &str) -> Option<String> {
+    for line in passwd.lines() {
+        let fields: Vec<&str> = line.split(':').collect();
+        if fields.len() >= 6 && fields[0] == user {
+            let home = fields[5];
+            if home.starts_with('/') && !home.is_empty() {
+                return Some(home.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Shell resolution, mirroring the host's fail-closed wording.
@@ -257,4 +377,26 @@ fn sanitize(job: &str) -> String {
 fn die(msg: &str, code: i32) -> ! {
     eprintln!("{msg}");
     std::process::exit(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `/etc/passwd` fallback of `linux_home`: the home field of the
+    /// invoking user's line, and nothing at all for lines that cannot
+    /// carry one (the caller then leaves HOME to the backend instead of
+    /// inventing a path).
+    #[test]
+    fn passwd_home_reads_the_home_field() {
+        let passwd = "root:x:0:0:root:/root:/bin/bash\n\
+                      xoviat:x:1000:1000::/home/xoviat:/bin/bash\n";
+        assert_eq!(passwd_home("xoviat", passwd).as_deref(), Some("/home/xoviat"));
+        assert_eq!(passwd_home("root", passwd).as_deref(), Some("/root"));
+        assert_eq!(passwd_home("nobody", passwd), None, "absent user");
+        // malformed / homeless entries never produce a guess
+        assert_eq!(passwd_home("bad", "bad:x:1\n"), None);
+        assert_eq!(passwd_home("nohome", "nohome:x:1:1:::/bin/sh\n"), None);
+        assert_eq!(passwd_home("rel", "rel:x:1:1:rel:relative\n"), None);
+    }
 }

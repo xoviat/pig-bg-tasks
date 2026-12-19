@@ -166,6 +166,6 @@ pub fn bg_handler(ctx: &Context, _args: &str) -> CommandResult {
 pub fn bg_tasks_handler(ctx: &Context, _args: &str) -> CommandResult {
     let reg = Registry::shared();
     reg.set_notifier(port_for(ctx));
-    ctx.notify(&ui::format_job_list(&reg), "info");
+    ctx.notify(&ui::format_job_list(reg), "info");
     CommandResult::Ok
 }

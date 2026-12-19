@@ -1,5 +1,42 @@
 # Changelog
 
+## [0.3.9] - 2026-12-19
+
+- **WSL jobs: `apt-get install` works under `danger-full-access`, `cargo install/check/build`
+  works under `workspace-write`, and no bare `wsl` call is ever needed from bash.** Four fixes:
+  1. **Bootstrap guards moved before the cache fast path** (`core/src/wsl.rs`). The
+     content-addressed release cache lives under `<configRoot>` on the Windows side and is shared
+     between distros, so a cache hit could exec a runnable runner into a distro with no `bwrap`
+     (confined jobs died `SANDBOX_UNAVAILABLE`) and no `cargo` (the job's own command failed
+     `cargo: command not found` — the fast path also skipped the `$HOME/.cargo/bin` PATH export).
+     The `command -v` guards for the apt list and rustup now run before the fast path (a hit skips
+     only the runner *build*), and `export PATH="$HOME/.cargo/bin:$PATH"` happens before the
+     fast-path `exec`.
+  2. **Passwordless sudo for `danger-full-access` jobs** (bootstrap, gated on the payload mode):
+     when `sudo -n true` fails, a nested `wsl.exe -u root` writes a `visudo`-validated
+     `/etc/sudoers.d/pig-wsl-<user>` atomically. A job has no tty, so the distro's passworded sudo
+     could never be answered — `sudo apt-get install` previously required a manual
+     `wsl -u root` from bash (and silently regressed whenever the distro was reset).
+  3. **The runner carries the guest's environment and write roots** (`pig_wsl_runner.rs`): mxc's
+     Bubblewrap backend runs `--clearenv` and defaults `HOME` to the *working directory* (that is
+     why jobs saw `HOME=/mnt/c/…/xui` and `$HOME/.cargo/env: No such file`). The runner now puts
+     the distro's real `HOME` (from `HOME` or the `/etc/passwd` fallback), a `PATH` with
+     `$HOME/.cargo/bin`, `USER`/`LOGNAME`, `LANG`, `WSL_DISTRO_NAME` and the injected `GH_TOKEN`
+     into the request env (and into `Spec.env_extra` for the bare path), and workspace-write gains
+     the distro-side analogues of the host's default extras — `$HOME/.cargo`, `$HOME/.rustup`
+     (created on demand) and `$HOME/go` when present — so cargo's registry/toolchain writes land
+     in granted roots instead of a read-only `$HOME`.
+  4. **The Linux guest's read-only roots are an explicit list, never `/`**
+     (`runner::request::LINUX_GUEST_READONLY_ROOTS`: `/home /boot /media /mnt /opt /root /run
+     /srv /snap /sys /usr/local /var`). mxc emits policy mounts *after* its standard virtual
+     filesystems, so a `readonlyPaths: ["/"]` entry re-binds the root over the sandbox's writable
+     `/dev` and every `2>/dev/null` failed with `Permission denied` (fixed upstream request:
+     microsoft/mxc#2039). The list preserves the broad READ `/` granted; deny-by-default means a
+     read outside it needs a new entry, and the runner drops entries the invoking user cannot read
+     (`/root` under mode 700) or the distro lacks — mxc refuses a grant it cannot delegate.
+- **`wsl` jobs: dependency guards and sudo provisioning precede the cache fast path** — see above;
+  `bootstrap_installs_builds_and_hands_over` now asserts the guard-before-fast-path ordering.
+
 ## [0.3.8] - 2026-12-16
 
 - **`wsl` parameter on `bash` (Windows)**: `wsl=true` runs the command **inside a WSL distro

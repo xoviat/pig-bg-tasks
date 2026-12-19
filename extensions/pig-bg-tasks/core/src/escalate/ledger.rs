@@ -78,7 +78,7 @@ mod tests {
         record(s, Kind::Command); // idempotent
         assert!(consume(s, Kind::Command), "first consume spends it");
         assert!(!consume(s, Kind::Command), "second consume fails");
-        assert!(consume(s, Kind::Command) == false);
+        assert!(!consume(s, Kind::Command));
         forget(s);
     }
 
