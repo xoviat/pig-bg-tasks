@@ -51,7 +51,7 @@ PIG_HOME=<scratch-home> pig -ne -e "$(pwd)/extensions/pig-bg-tasks" -p   # piped
 
 # plain cargo — run inside the crate:
 cd extensions/pig-bg-tasks
-cargo test                            # 17 tests: 2 unit + 14 smoke + 1 Go-client — the engine's ~143 unit tests live in core/
+cargo test                            # 22 tests: 7 unit + 14 smoke + 1 Go-client — the engine's ~158 unit tests live in core/
 cargo clippy --all-targets -- -D warnings   # clippy gate: warnings are errors (both crates — see TESTING.md §6)
 cargo check --target x86_64-unknown-linux-gnu --all-targets   # Unix compile gate (rustup target add first)
 ```
@@ -103,7 +103,9 @@ not backgrounded-against-the-model's-plan.
 
 Logs: `%TEMP%\pi-bg-tasks\<taskId>.log` (the temp root is inside the workspace-write grant — a
 confined child writes its own log). Bare spawns are fd-direct (kernel moves the bytes); confined
-mxc spawns pump piped stdout/stderr into the same log. Cap 64 MiB with auto-kill; `session_start`
+mxc spawns pump piped stdout/stderr into the same log. On a **Windows Git Bash** job that stderr
+pump also carries the pre-start handshake described below, so a transient MSYS `0xC0000142`
+startup failure is retried instead of failing the job. Cap 64 MiB with auto-kill; `session_start`
 sweeps logs older than 24 h; `session_shutdown` silently kills everything (Job objects guarantee no
 orphans, even on hard extension death).
 
@@ -369,6 +371,37 @@ Notes:
 - Safe to re-run as an update; `uninstall.ps1` reverts the DLL and the PE flags from the manifest.
 - Gate in the fork: `tools/final-verify.sh` → `RESULT: 14 passed, 0 failed` ("git bash works inside
   the mxc sandbox").
+
+### Built-in retry for transient `0xC0000142` startup failures
+
+The DLL patch fixes the runtime; the extension additionally protects the **initial startup**
+itself. Even with a healthy runtime, a fresh MSYS process occasionally dies with
+`STATUS_DLL_INIT_FAILED (0xC0000142)` during its own DLL initialization — before bash runs
+anything (observed with Git for Windows `2.98.0.rc0` / MSYS `3.6.12-2fa60dfe`: fresh-container
+soaks failed at iterations 26 and 117, ~223 ms after process creation). Rather than fail the job
+on a failure that ran nothing, a confined **Windows Git Bash** spawn now gets a bounded retry:
+
+- **Handshake first, retry second.** The payload is prefixed with a bash-builtin-only
+  `printf '\036PIG_BASH_READY:<job-token>\036\n' >&2 || exit 96;` — emitted *before* the payload,
+  on stderr (no writable path needed), on the same line (payload line numbers unchanged). The
+  marker-aware stderr pump scrubs it from the log and publishes readiness; only a
+  **pre-marker** `0xC0000142` exit (payload never ran) is retried — at most three attempts, each a
+  fresh spawn with a fresh process/container layout. Once the marker is observed the command is
+  never run again automatically.
+- **Narrow eligibility.** Windows host + confined spawn + ordinary host bash job (not `wsl=true`)
+  + the resolved shell being Git for Windows' `bash.exe`. Bare (`danger-full-access`), WSL, and
+  every other shell/host take exactly one attempt and never wait.
+- **Order matters.** On a terminal exit both output pumps are drained *before* readiness is
+  classified (a fast command can print the marker and run its payload while the exit watcher wins
+  the race), and an unknown readiness is never retried: at-most-once beats recovery.
+- **Evidence kept, output clean.** A failed attempt's log is renamed to
+  `<log>.startup-failure-<n>.log` (the mxc launcher's diagnostic stays available), the accepted
+  attempt's log holds only its own bytes, and each retry emits one `startup_retry` debug record
+  (log id, attempt, pid, signed + hex status). A 5 s startup timeout kills the tree and returns a
+  startup error rather than leaking an unregistered job; `BASH_ENV`/`ENV` are suppressed for a
+  probed job so an inherited startup hook can never run twice.
+
+Full design, evidence and test matrix: [`docs/MSYS_DLL_INIT_RETRY.md`](docs/MSYS_DLL_INIT_RETRY.md).
 
 ## License
 

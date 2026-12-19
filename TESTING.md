@@ -219,6 +219,8 @@ isolation.
 ```bash
 cargo test                                 # extension crate: unit tests + 14 smoke tests + 1 Go-client test
 (cd core && cargo test)                    # pig-bg-tasks-core: the engine's unit tests (its own workspace)
+# both suites: 22 extension tests (7 unit + 14 smoke + 1 Go-client) and
+# 158+1 core tests as of 0.3.10
 cargo clippy --all-targets -- -D warnings               # extension crate: clippy gate (warnings are errors)
 (cd core && cargo clippy --all-targets -- -D warnings)  # pig-bg-tasks-core: clippy gate
 # Linux is proven NATIVELY, not by cross-checking from Windows: the `wsl`
@@ -261,6 +263,36 @@ one too many. It binds real sockets under the OS temp dir — run it
 unconfined like the rest of §6 (see §7's note). The `bg::dbg` trace test
 tolerates the link tests' concurrent appends to the shared
 `%TEMP%\pi-bg-tasks\bash-calls.jsonl`.
+
+### Startup handshake + retry (`core/src/runner/proc.rs`, 0.3.10)
+
+The MSYS `0xC0000142` startup retry (`docs/MSYS_DLL_INIT_RETRY.md`) is tested at two levels,
+both inside `cargo test` in `core/`:
+
+- **Deterministic attempt scripting.** A `#[cfg(test)]`-only spawn adapter
+  (`runner::proc::testbench`) replaces `mxc_sdk::v1::spawn` for the duration of one test — there
+  is deliberately no environment-variable fault switch in the production spawn path. It scripts
+  the attempt sequence (exit code and delay, stderr bytes and their delay, an attempt that never
+  exits, an attempt with no stderr pipe) and counts kills/spawns left over, which gives the
+  invariants that need determinism: `-1073741502` is `0xC0000142`; the retry predicate rejects
+  every other status, a kill, an `Err`, an exhausted budget and above all `ready=true`; exactly
+  three attempts on a persistent pre-marker failure (then the original failure semantics);
+  two-failures-then-success with the accepted log holding only its own output; **drain-before-
+  classify** (exit first, marker bytes arriving 200 ms later ⇒ never retried); post-marker
+  `0xC0000142` returned as-is; the 5 s startup timeout killing and reporting without retrying; a
+  job with no observable stderr disarming the probe instead of waiting; an unprobed spec never
+  waiting; and failed-attempt logs renamed to `<log>.startup-failure-<n>.log`. The marker parser
+  itself is fed one byte at a time (every possible chunk boundary), with only the first marker
+  removed and the bytes around it — and an unfinished marker at EOF — preserved.
+- **Real confined Git Bash runs** (Windows, `#[cfg(windows)]`, `testbench::serialize()` so no
+  script can be in flight): end-to-end echo asserting the real `printf` produces exactly our
+  marker bytes, readiness is published, the marker never reaches the log and the job returns
+  inside the budget; a nonzero (`exit 7`) status in **read-only and workspace-write** with the
+  payload asserted to run exactly once and no `startup-failure-*` archive; and 256 KiB of
+  immediate output on *each* stream with every byte accounted for (no pipe deadlock). Each test
+  prints `SKIP: …` and passes when this machine has no Git Bash or no working mxc backend — the
+  probe only exists for Windows Git Bash confined spawns, so a non-Windows host simply has
+  nothing to run here.
 
 ### WSL end-to-end (`tests/wsl_job.rs`)
 

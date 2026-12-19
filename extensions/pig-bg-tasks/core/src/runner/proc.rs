@@ -18,6 +18,18 @@
 //! `MxcProcess::wait(&mut)` would hold the mutex for the process's whole
 //! lifetime and deadlock `bg_stop`'s concurrent `kill(&mut)`.
 //!
+//! **Startup handshake + bounded retry (Windows Git Bash only):** a probed
+//! spec carries a [`StartupProbe`] — bash prints its marker on stderr *before*
+//! the payload, the marker-aware stderr pump scrubs it and publishes
+//! readiness, and [`Handle::start_confined`] retries ONLY a pre-marker
+//! `0xC0000142` (`STATUS_DLL_INIT_FAILED`) exit, up to `max_attempts` fresh
+//! spawns. Once the marker is observed the payload has run and must never be
+//! run again automatically, so a terminal exit always drains both output
+//! pumps BEFORE readiness is classified (drain-before-classify), and an
+//! unknown readiness is never retried. Unprobed specs — everything outside a
+//! Windows Git Bash confined spawn — keep the original single-attempt,
+//! never-wait behavior byte for byte.
+//!
 //! **Cross-platform note:** the `windows` crate and job-object machinery are
 //! `#[cfg(windows)]`-gated. On Unix the bare backend puts the child in its
 //! own process group (`process_group(0)`) and `kill(-pgid, SIGKILL)` takes
@@ -31,7 +43,7 @@ use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::bg::{Exit, ExitState, Handle as TaskHandle};
 use mxc_sdk::v1::{ContainerRequest, MxcProcess, SpawnOptions};
@@ -44,6 +56,67 @@ fn g<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `STATUS_DLL_INIT_FAILED` (`0xC0000142`) as the signed `i32` a Windows
+/// exit carries it in — the ONLY status the startup retry accepts.
+pub const DLL_INIT_FAILED: i32 = 0xC000_0142u32 as i32;
+
+/// The same status for telemetry (hex, no payload, no environment).
+const DLL_INIT_FAILED_HEX: &str = "0xC0000142";
+
+/// Bounded wait for a PROBED attempt's handshake. The marker comes from a
+/// bash builtin executed before the payload, so a healthy start publishes it
+/// within a few hundred milliseconds of process creation; the budget only
+/// bounds a start whose instrumentation never arrives (then the attempt is
+/// killed and reported — see [`Handle::start_confined`]). An UNPROBED spawn
+/// never waits at all.
+#[cfg(not(test))]
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Unit tests script their attempts, so the budget is shrunk to keep the
+/// timeout test fast. Production builds take the 5 s value above.
+#[cfg(test)]
+const STARTUP_TIMEOUT: Duration = Duration::from_millis(600);
+
+/// How long a terminal exit waits for both output pumps to finish before the
+/// attempt is classified anyway (the bounded half of drain-before-classify).
+/// A lingering grandchild can hold a pipe open after the root exits; when
+/// that happens readiness is UNKNOWN, and unknown readiness is never retried
+/// (at-most-once beats recovery).
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// One job's pre-start handshake — see the module note. The marker is a
+/// correctness token, not a security secret, but it IS unique per job (job
+/// id + randomness): one job's marker must never satisfy another's.
+#[derive(Clone)]
+pub struct StartupProbe {
+    /// The exact byte sequence bash writes to stderr before the payload.
+    pub marker: Vec<u8>,
+    /// Published by the marker-aware stderr pump once the marker has been
+    /// seen (and scrubbed out of the log).
+    pub ready: Arc<AtomicBool>,
+    /// Total attempts including the first (production value: 3).
+    pub max_attempts: u32,
+}
+
+impl StartupProbe {
+    pub fn new(marker: Vec<u8>, max_attempts: u32) -> Self {
+        Self {
+            marker,
+            ready: Arc::new(AtomicBool::new(false)),
+            max_attempts: max_attempts.max(1),
+        }
+    }
+
+    /// Handshake readiness. `SeqCst`: written by the stderr pump thread,
+    /// read by the spawn loop and by drain-before-classify.
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::SeqCst)
+    }
+
+    pub fn set_ready(&self, ready: bool) {
+        self.ready.store(ready, Ordering::SeqCst);
+    }
+}
+
 /// One spawn.
 pub struct Spec {
     pub argv: Vec<String>,
@@ -54,6 +127,11 @@ pub struct Spec {
     pub log_path: String,
     /// `Some` = confined spawn through MXC; `None` = bare.
     pub request: Option<ContainerRequest>,
+    /// `Some` = pre-start handshake + bounded retry. Set only by
+    /// `src/ext/bash.rs::build_spec`, only for a Windows Git Bash confined
+    /// host job; `None` for every other spawn (bare, WSL, non-Git-Bash
+    /// shells, tests) — which then take exactly one attempt and never wait.
+    pub startup: Option<StartupProbe>,
 }
 
 /// Kernel handle wrapper (Windows). Safety: `HANDLE`s are process-wide
@@ -81,6 +159,10 @@ enum Inner {
         child: Arc<Mutex<Child>>,
     },
     Mxc { proc: Arc<Mutex<MxcProcess>> },
+    /// Test-only: a scripted attempt with no real process (see
+    /// `testbench`). Compiled out of production builds.
+    #[cfg(test)]
+    Scripted,
 }
 
 /// A running spawn implementing [`crate::bg::Handle`].
@@ -100,30 +182,7 @@ impl TaskHandle for Handle {
     /// Windows has no SIGTERM — this IS the stop.
     fn kill(&self) {
         self.killed.store(true, Ordering::SeqCst);
-        match &self.inner {
-            #[cfg(windows)]
-            Inner::Bare { term, job } => unsafe {
-                if let Some(job) = job {
-                    let _ = windows::Win32::System::JobObjects::TerminateJobObject(job.0, 1);
-                } else {
-                    let _ = windows::Win32::System::Threading::TerminateProcess(term.0, 1);
-                }
-            },
-            #[cfg(not(windows))]
-            Inner::Bare { child } => {
-                // Whole tree: the child leads its own process group (see
-                // `start_bare`), so the negative pid reaches grandchildren;
-                // the direct-child kill is the fallback (group already gone).
-                unsafe {
-                    libc::kill(-(self.pid as i32), libc::SIGKILL);
-                }
-                let _ = g(child).kill();
-            }
-            Inner::Mxc { proc } => {
-                let mut p = g(proc);
-                let _ = p.kill();
-            }
-        }
+        kill_tree(&self.inner, self.pid);
     }
 
     /// Block until terminal (broadcast-safe; many waiters).
@@ -142,20 +201,50 @@ enum Poll {
     Err(String),
 }
 
+/// Whole tree for a spawn: job object when attached, direct process
+/// otherwise. Windows has no SIGTERM — this IS the stop. Shared by
+/// [`Handle::kill`] and by the startup-timeout path. (On Windows the
+/// branches terminate by handle, so `pid` is only needed by the POSIX one.)
+#[cfg_attr(windows, allow(unused_variables))]
+fn kill_tree(inner: &Inner, pid: u32) {
+    match inner {
+        #[cfg(windows)]
+        Inner::Bare { term, job } => unsafe {
+            if let Some(job) = job {
+                let _ = windows::Win32::System::JobObjects::TerminateJobObject(job.0, 1);
+            } else {
+                let _ = windows::Win32::System::Threading::TerminateProcess(term.0, 1);
+            }
+        },
+        #[cfg(not(windows))]
+        Inner::Bare { child } => {
+            // Whole tree: the child leads its own process group (see
+            // `start_bare`), so the negative pid reaches grandchildren;
+            // the direct-child kill is the fallback (group already gone).
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+            let _ = g(child).kill();
+        }
+        Inner::Mxc { proc } => {
+            let mut p = g(proc);
+            let _ = p.kill();
+        }
+        #[cfg(test)]
+        Inner::Scripted => testbench::record_kill(),
+    }
+}
+
 impl Handle {
     /// Spawn the command (the one spawn entry point).
-    pub fn start(spec: Spec) -> Result<Handle, String> {
+    pub fn start(mut spec: Spec) -> Result<Handle, String> {
         if spec.argv.is_empty() {
             return Err("proc: empty argv".to_string());
         }
         ensure_dir(&spec.log_path)?;
-        let Spec { argv, cwd, env_extra, log_path, request } = spec;
-        match request {
-            Some(request) => Self::start_confined(
-                Spec { argv, cwd, env_extra, log_path, request: None },
-                request,
-            ),
-            None => Self::start_bare(Spec { argv, cwd, env_extra, log_path, request: None }),
+        match spec.request.take() {
+            Some(request) => Self::start_confined(spec, request),
+            None => Self::start_bare(spec),
         }
     }
 
@@ -219,30 +308,270 @@ impl Handle {
         Ok(Handle { pid, killed, exit, inner })
     }
 
+    /// The confined spawn: one fresh `ContainerRequest` spawn per attempt,
+    /// plus the bounded startup retry for a probed job (module note). The
+    /// state machine lives HERE — below both the foreground and the
+    /// background caller — so a retried job is indistinguishable from a
+    /// first-try one, and it never engages for an unprobed spec.
     fn start_confined(spec: Spec, request: ContainerRequest) -> Result<Handle, String> {
-        let mut proc = mxc_sdk::v1::spawn(request, SpawnOptions::default())
-            .map_err(|e| format!("proc: spawn: {e}"))?;
-        let pid = proc.id();
-        // Take the pipes up front; pump them to the log file (truncate first,
-        // then two O_APPEND handles so concurrent streams cannot tear).
-        let stdout = proc.take_stdout();
-        let stderr = proc.take_stderr();
-        let _ = File::create(&spec.log_path);
-        let out_file = open_append(&spec.log_path)?;
-        let err_file = open_append(&spec.log_path)?;
-        if let Some(mut stream) = stdout {
-            std::thread::spawn(move || pump(&mut stream, out_file));
-        }
-        if let Some(mut stream) = stderr {
-            std::thread::spawn(move || pump(&mut stream, err_file));
-        }
+        let log_path = spec.log_path.clone();
+        let max_attempts = spec.startup.as_ref().map(|p| p.max_attempts.max(1)).unwrap_or(1);
+        let mut attempt: u32 = 0;
 
-        let proc = Arc::new(Mutex::new(proc));
-        let killed = Arc::new(AtomicBool::new(false));
-        let exit = Arc::new(ExitState::new());
-        spawn_watcher(WatchKind::Mxc(proc.clone()), killed.clone(), exit.clone());
-        Ok(Handle { pid, killed, exit, inner: Inner::Mxc { proc } })
+        loop {
+            attempt += 1;
+            let probe = spec.startup.clone();
+            if let Some(p) = &probe {
+                // Fresh handshake state per attempt: a previous attempt's
+                // pump must never be able to satisfy this one.
+                p.set_ready(false);
+            }
+
+            // Every attempt is a NEW spawn — a fresh process/container
+            // layout, never a half-initialized one.
+            let mut started = spawn_attempt(&request)?;
+            // No observable stderr → no handshake is possible. Never wait
+            // for a marker that cannot arrive (the startup timeout would
+            // kill a healthy job): fall back to one plain attempt.
+            let probe = if started.stderr.is_some() { probe } else { None };
+            // Fresh final log for THIS attempt, then the pumps (two
+            // O_APPEND handles so concurrent streams cannot tear).
+            let _ = File::create(&log_path);
+            let pumps = match start_pumps(&mut started, &log_path, probe.clone()) {
+                Ok(p) => p,
+                Err(e) => {
+                    // Never leave a spawned-but-unowned process behind.
+                    started.kill();
+                    return Err(e);
+                }
+            };
+
+            // Unprobed: the original behavior — hand the job over at once and
+            // let the pumps stream in the background. This is every
+            // non-Windows-Git-Bash spawn.
+            let Some(probe) = probe else {
+                return Ok(started.into_handle());
+            };
+
+            let deadline = Instant::now() + STARTUP_TIMEOUT;
+            let observed = loop {
+                if probe.is_ready() {
+                    break Observed::Ready;
+                }
+                if let Some(exit) = started.exit.get() {
+                    break Observed::Exit(exit);
+                }
+                if Instant::now() >= deadline {
+                    break Observed::Timeout;
+                }
+                std::thread::sleep(Duration::from_millis(POLL_MS));
+            };
+
+            match observed {
+                // Still running AND handshaken: the payload may be mid-flight,
+                // so hand the job over now (the pumps keep streaming; their
+                // handles detach with this scope).
+                Observed::Ready => return Ok(started.into_handle()),
+
+                Observed::Exit(exit) => {
+                    // Readiness already published: the payload ran, so this
+                    // exit is terminal — hand it over at once (the pump
+                    // finishes flushing on its own).
+                    if probe.is_ready() {
+                        return Ok(started.into_handle());
+                    }
+                    // Drain BEFORE classifying — the order is load-bearing:
+                    // a fast command can have printed the marker and run its
+                    // payload while the exit watcher won the race, and
+                    // classifying from a half-drained pump would re-run it.
+                    if !pumps.drain(DRAIN_TIMEOUT) {
+                        // Readiness UNKNOWN (some pipe is still open, e.g. a
+                        // lingering grandchild): unknown is never retried.
+                        return Ok(started.into_handle());
+                    }
+                    if !retryable(&exit, probe.is_ready(), attempt, max_attempts) {
+                        return Ok(started.into_handle());
+                    }
+                    // Pre-marker `0xC0000142`: keep this attempt's evidence
+                    // aside, then start clean (fresh log, fresh spawn).
+                    archive_failed_attempt(&log_path, attempt);
+                    trace_retry(&log_path, attempt, attempt + 1, started.pid, &exit);
+                    continue;
+                }
+
+                Observed::Timeout => {
+                    // No handshake within the budget: kill the tree, drain
+                    // what it produced and fail loudly rather than leak an
+                    // unregistered (possibly still running) job. Never a
+                    // retry — the payload may already have run.
+                    started.kill();
+                    let _ = pumps.drain(DRAIN_TIMEOUT);
+                    return Err(format!(
+                        "proc: startup handshake timed out after {}ms \
+                         (attempt {attempt}/{max_attempts}); the command was killed \
+                         before its handshake",
+                        STARTUP_TIMEOUT.as_millis()
+                    ));
+                }
+            }
+        }
     }
+}
+
+/// One spawned confined attempt, before it is accepted as the job's
+/// [`Handle`]: the output pipes are still ours to pump and the terminal state
+/// is still ours to classify (the retry loop above).
+struct Started {
+    pid: u32,
+    stdout: Option<Box<dyn Read + Send>>,
+    stderr: Option<Box<dyn Read + Send>>,
+    killed: Arc<AtomicBool>,
+    exit: Arc<ExitState>,
+    inner: Inner,
+}
+
+impl Started {
+    /// Accept this attempt as the job's handle.
+    fn into_handle(self) -> Handle {
+        Handle { pid: self.pid, killed: self.killed, exit: self.exit, inner: self.inner }
+    }
+
+    /// Stop this attempt's tree (startup-timeout path).
+    fn kill(&self) {
+        self.killed.store(true, Ordering::SeqCst);
+        kill_tree(&self.inner, self.pid);
+    }
+}
+
+/// What a probed attempt ran into first.
+enum Observed {
+    /// The marker was seen: the payload has (started to) run.
+    Ready,
+    /// The process reached a terminal state.
+    Exit(Exit),
+    /// No handshake within [`STARTUP_TIMEOUT`].
+    Timeout,
+}
+
+/// Fresh spawn for ONE attempt: a new `ContainerRequest` spawn (hence a
+/// fresh process/container layout), its pipes taken up front, and the normal
+/// PID/killed/exit state wired to a watcher.
+fn spawn_attempt(request: &ContainerRequest) -> Result<Started, String> {
+    #[cfg(test)]
+    {
+        if let Some(scripted) = testbench::spawn(request) {
+            return scripted;
+        }
+    }
+    let mut proc = mxc_sdk::v1::spawn(request.clone(), SpawnOptions::default())
+        .map_err(|e| format!("proc: spawn: {e}"))?;
+    let pid = proc.id();
+    let stdout = proc.take_stdout();
+    let stderr = proc.take_stderr();
+    let killed = Arc::new(AtomicBool::new(false));
+    let exit = Arc::new(ExitState::new());
+    let proc = Arc::new(Mutex::new(proc));
+    spawn_watcher(WatchKind::Mxc(proc.clone()), killed.clone(), exit.clone());
+    Ok(Started { pid, stdout, stderr, killed, exit, inner: Inner::Mxc { proc } })
+}
+
+/// Start an attempt's two output pumps. stderr carries the probe when the
+/// job has one: it scrubs the marker out of the log and publishes
+/// readiness. Returns the completion gate the retry loop drains before it
+/// classifies a terminal exit.
+fn start_pumps(
+    started: &mut Started,
+    log_path: &str,
+    probe: Option<StartupProbe>,
+) -> Result<Pumps, String> {
+    let out_file = open_append(log_path)?;
+    let err_file = open_append(log_path)?;
+    let out_done = Arc::new(AtomicBool::new(started.stdout.is_none()));
+    let err_done = Arc::new(AtomicBool::new(started.stderr.is_none()));
+    if let Some(mut stream) = started.stdout.take() {
+        let done = out_done.clone();
+        std::thread::spawn(move || {
+            pump(&mut stream, out_file);
+            done.store(true, Ordering::SeqCst);
+        });
+    }
+    if let Some(mut stream) = started.stderr.take() {
+        let done = err_done.clone();
+        std::thread::spawn(move || {
+            match probe {
+                Some(p) => pump_handshake(&mut stream, err_file, p),
+                None => pump(&mut stream, err_file),
+            }
+            done.store(true, Ordering::SeqCst);
+        });
+    }
+    Ok(Pumps { out_done, err_done })
+}
+
+/// Completion gate for an attempt's output pumps.
+struct Pumps {
+    out_done: Arc<AtomicBool>,
+    err_done: Arc<AtomicBool>,
+}
+
+impl Pumps {
+    /// Both pumps reached EOF (all their bytes are in the log).
+    fn drained(&self) -> bool {
+        self.out_done.load(Ordering::SeqCst) && self.err_done.load(Ordering::SeqCst)
+    }
+
+    /// Bounded drain: `true` when BOTH pumps finished within `timeout`.
+    /// Pump threads outliving the window are detached — they keep streaming
+    /// to the log exactly as an unprobed spawn does — and the caller must
+    /// then treat readiness as unknown (never retry).
+    fn drain(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while !self.drained() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        true
+    }
+}
+
+/// The ONLY retryable outcome: the process died with `0xC0000142` BEFORE the
+/// handshake (so the payload never ran), nobody killed it, nothing went wrong
+/// at the spawn level, and the attempt budget still has room. Everything
+/// else — any other status, an `Err`, an explicit kill, `ready`, an
+/// exhausted budget — is terminal.
+fn retryable(exit: &Exit, ready: bool, attempt: u32, max_attempts: u32) -> bool {
+    !ready
+        && exit.err.is_none()
+        && !exit.killed
+        && exit.code == DLL_INIT_FAILED
+        && attempt < max_attempts
+}
+
+/// Move a failed attempt's CLOSED log aside (`<log>.startup-failure-<n>.log`)
+/// so the next attempt starts from a clean final log and the accepted
+/// attempt's log never carries a failed attempt's bytes (the mxc launcher's
+/// `STATUS_DLL_INIT_FAILED` diagnostic included). Best effort: losing the
+/// archive must never lose the retry.
+fn archive_failed_attempt(log_path: &str, attempt: u32) {
+    let dest = format!("{log_path}.startup-failure-{attempt}.log");
+    if let Err(e) = std::fs::rename(log_path, &dest) {
+        crate::bg::dbg::trace(serde_json::json!({
+            "phase": "startup_retry_archive_failed", "log": log_path,
+            "attempt": attempt, "err": e.to_string()
+        }));
+    }
+}
+
+/// One debug line per retry: job/log id, attempt, pid, signed + hex status.
+/// No payload, no environment.
+fn trace_retry(log_path: &str, attempt: u32, next_attempt: u32, pid: u32, exit: &Exit) {
+    crate::bg::dbg::trace(serde_json::json!({
+        "phase": "startup_retry", "log": log_path, "attempt": attempt,
+        "next_attempt": next_attempt, "pid": pid, "code": exit.code,
+        "status": DLL_INIT_FAILED_HEX
+    }));
 }
 
 enum WatchKind {
@@ -304,6 +633,108 @@ fn pump(stream: &mut dyn Read, mut file: File) {
     let _ = file.flush();
 }
 
+/// The handshake stderr pump: strips the FIRST exact marker out of the log
+/// (publishing readiness the moment it does) and streams everything else —
+/// chunk by chunk, never line-buffered, so partial stderr lines keep
+/// streaming. After readiness every byte passes through unchanged,
+/// including later text that merely resembles the marker.
+fn pump_handshake(stream: &mut dyn Read, mut file: File, probe: StartupProbe) {
+    let mut scrub = Scrubber::new(probe.marker.clone(), probe.ready.clone());
+    let mut buf = [0u8; 16 * 1024];
+    let mut out: Vec<u8> = Vec::with_capacity(buf.len());
+    loop {
+        let n = match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        out.clear();
+        scrub.feed(&buf[..n], &mut out);
+        if !out.is_empty() {
+            let _ = file.write_all(&out);
+        }
+    }
+    // A marker that never completed before EOF is real output: flush it.
+    out.clear();
+    scrub.finish(&mut out);
+    if !out.is_empty() {
+        let _ = file.write_all(&out);
+    }
+    let _ = file.flush();
+}
+
+/// Marker state machine behind [`pump_handshake`]: retains only what can
+/// still become the marker, so a chunk boundary never truncates unrelated
+/// stderr and the retained bytes stay bounded by the marker length.
+struct Scrubber {
+    marker: Vec<u8>,
+    pending: Vec<u8>,
+    found: bool,
+    ready: Arc<AtomicBool>,
+}
+
+impl Scrubber {
+    fn new(marker: Vec<u8>, ready: Arc<AtomicBool>) -> Self {
+        Self { marker, pending: Vec::new(), found: false, ready }
+    }
+
+    /// Consume `input`; append to `out` every byte that is safe to write
+    /// now. Sets readiness when the first complete marker is removed.
+    fn feed(&mut self, input: &[u8], out: &mut Vec<u8>) {
+        if self.found {
+            out.extend_from_slice(input);
+            return;
+        }
+        if self.marker.is_empty() {
+            // Degenerate marker: nothing to wait for, nothing to remove.
+            self.found = true;
+            self.ready.store(true, Ordering::SeqCst);
+            out.extend_from_slice(input);
+            return;
+        }
+        self.pending.extend_from_slice(input);
+        if let Some(i) = find_bytes(&self.pending, &self.marker) {
+            out.extend_from_slice(&self.pending[..i]);
+            out.extend_from_slice(&self.pending[i + self.marker.len()..]);
+            self.pending.clear();
+            self.found = true;
+            self.ready.store(true, Ordering::SeqCst);
+            return;
+        }
+        // No complete marker yet: keep only the longest suffix that could
+        // still turn into one, stream the rest.
+        let keep = partial_suffix_len(&self.pending, &self.marker);
+        let cut = self.pending.len() - keep;
+        if cut > 0 {
+            out.extend_from_slice(&self.pending[..cut]);
+            self.pending.drain(..cut);
+        }
+    }
+
+    /// EOF: retained bytes never formed a marker — they are real output and
+    /// must reach the log.
+    fn finish(&mut self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.pending);
+        self.pending.clear();
+    }
+}
+
+/// First occurrence of `needle` in `haystack`.
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Length of the longest suffix of `buf` that is a PROPER prefix of
+/// `marker` — always `< marker.len()`, because a complete marker is matched
+/// first. This is what keeps a marker split across reads from being written
+/// out (and from truncating the bytes around it).
+fn partial_suffix_len(buf: &[u8], marker: &[u8]) -> usize {
+    let max = buf.len().min(marker.len().saturating_sub(1));
+    (0..=max).rev().find(|&k| buf.ends_with(&marker[..k])).unwrap_or(0)
+}
+
 /// Put the child (by pid) in a `KILL_ON_JOB_CLOSE` job; `None` when the
 /// host refuses (nested jobs older than Win8, access denied) — callers keep
 /// working with the direct-process fallback.
@@ -356,6 +787,157 @@ unsafe fn open_process_for_terminate(pid: u32) -> Result<windows::Win32::Foundat
 }
 
 #[cfg(test)]
+pub(crate) mod testbench {
+    //! Test-only spawn adapter for the retry state machine: a scripted
+    //! sequence of attempts, installed for the duration of one test (the
+    //! guard's lock keeps two scripted tests from sharing a script). It is
+    //! compiled in ONLY under `cfg(test)` — there is deliberately no
+    //! environment-variable fault switch in the production spawn path.
+
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicUsize;
+
+    /// One scripted attempt.
+    #[derive(Default)]
+    pub(crate) struct Attempt {
+        /// Bytes the stdout pump gets (EOF right after).
+        pub stdout: Vec<u8>,
+        /// Bytes the stderr pump gets (EOF right after) — where a handshake
+        /// marker would arrive in production.
+        pub stderr: Vec<u8>,
+        /// Delay before the stderr reader hands over its first chunk (lets a
+        /// test win the exit-vs-marker race deterministically).
+        pub stderr_delay: Duration,
+        /// Terminal exit to publish as `(code, delay)`; `None` = the attempt
+        /// never exits on its own (so the startup timeout fires).
+        pub exit: Option<(i32, Duration)>,
+        /// Deliver no stderr pipe at all (the probe must disarm).
+        pub omit_stderr: bool,
+    }
+
+    impl Attempt {
+        /// Dies immediately with `0xC0000142` and no output — the pre-marker
+        /// failure this whole feature exists for.
+        pub(crate) fn failed() -> Self {
+            Self { exit: Some((DLL_INIT_FAILED, Duration::ZERO)), ..Default::default() }
+        }
+
+        /// Runs until killed (no terminal exit of its own).
+        pub(crate) fn running() -> Self {
+            Self::default()
+        }
+    }
+
+    static PLAN: Mutex<Option<VecDeque<Attempt>>> = Mutex::new(None);
+    static SER: Mutex<()> = Mutex::new(());
+    static KILLS: AtomicUsize = AtomicUsize::new(0);
+
+    /// Install a scripted sequence; dropping the guard uninstalls it.
+    pub(crate) fn install(plan: Vec<Attempt>) -> ScriptGuard {
+        let guard = serialize();
+        *g(&PLAN) = Some(plan.into_iter().collect());
+        KILLS.store(0, Ordering::SeqCst);
+        guard
+    }
+
+    /// Serialize against every scripted test: a REAL spawn (the end-to-end
+    /// Git Bash test) must not run while a script is installed — it would
+    /// consume a scripted attempt instead of spawning.
+    pub(crate) fn serialize() -> ScriptGuard {
+        ScriptGuard { _ser: SER.lock().unwrap_or_else(|e| e.into_inner()) }
+    }
+
+    pub(crate) struct ScriptGuard {
+        _ser: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for ScriptGuard {
+        fn drop(&mut self) {
+            *g(&PLAN) = None;
+        }
+    }
+
+    /// Attempts the script still has left (a retry that never happened keeps
+    /// its entry).
+    pub(crate) fn remaining() -> usize {
+        g(&PLAN).as_ref().map(|p| p.len()).unwrap_or(0)
+    }
+
+    /// How many times the loop killed an attempt (the startup-timeout path).
+    pub(crate) fn kills() -> usize {
+        KILLS.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn record_kill() {
+        KILLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Called from `spawn_attempt` (test builds only) INSTEAD of mxc: `None`
+    /// = no script installed → the real spawn.
+    pub(super) fn spawn(_request: &ContainerRequest) -> Option<Result<Started, String>> {
+        let mut plan = g(&PLAN);
+        let plan = plan.as_mut()?;
+        let attempt = plan.pop_front().expect("testbench: script exhausted");
+        Some(build(attempt))
+    }
+
+    fn build(a: Attempt) -> Result<Started, String> {
+        let killed = Arc::new(AtomicBool::new(false));
+        let exit = Arc::new(ExitState::new());
+        if let Some((code, delay)) = a.exit {
+            let k = killed.clone();
+            let e = exit.clone();
+            std::thread::spawn(move || {
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                e.set(Exit { code, killed: k.load(Ordering::SeqCst), err: None });
+            });
+        }
+        let stdout: Box<dyn Read + Send> = Box::new(Delayed::new(a.stdout, Duration::ZERO));
+        let stderr: Option<Box<dyn Read + Send>> = if a.omit_stderr {
+            None
+        } else {
+            Some(Box::new(Delayed::new(a.stderr, a.stderr_delay)))
+        };
+        Ok(Started {
+            pid: 4242,
+            stdout: Some(stdout),
+            stderr,
+            killed,
+            exit,
+            inner: Inner::Scripted,
+        })
+    }
+
+    /// Hands over its bytes (then EOF), optionally after one delay — enough
+    /// to make pump-vs-exit ordering deterministic in a test.
+    struct Delayed {
+        inner: std::io::Cursor<Vec<u8>>,
+        delay: Option<Duration>,
+    }
+
+    impl Delayed {
+        fn new(bytes: Vec<u8>, delay: Duration) -> Self {
+            Self {
+                inner: std::io::Cursor::new(bytes),
+                delay: (!delay.is_zero()).then_some(delay),
+            }
+        }
+    }
+
+    impl Read for Delayed {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if let Some(d) = self.delay.take() {
+                std::thread::sleep(d);
+            }
+            self.inner.read(buf)
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -366,6 +948,7 @@ mod tests {
             env_extra: vec![],
             log_path: log.to_string_lossy().into_owned(),
             request: None,
+            startup: None,
         }
     }
 
@@ -540,5 +1123,477 @@ mod tests {
     #[cfg(windows)]
     fn count_named(name: &str) -> usize {
         tasklist_raw(name).to_lowercase().matches(&name.to_lowercase()).count()
+    }
+
+    // ---- startup handshake + bounded retry -----------------------------
+
+    /// The token → marker bytes the payload's `printf` emits.
+    fn marker(tok: &str) -> Vec<u8> {
+        let mut m = vec![0x1e];
+        m.extend_from_slice(b"PIG_BASH_READY:");
+        m.extend_from_slice(tok.as_bytes());
+        m.extend_from_slice(&[0x1e, b'\n']);
+        m
+    }
+
+    /// A confined spec carrying a probed handshake (what
+    /// `src/ext/bash.rs::build_spec` produces for a Windows Git Bash job).
+    fn probe_spec(log: &std::path::Path, marker: Vec<u8>) -> Spec {
+        Spec {
+            argv: vec!["bash".into(), "-c".into(), "echo hi".into()],
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            env_extra: vec![],
+            log_path: log.to_string_lossy().into_owned(),
+            request: Some(ContainerRequest::new("bash -c \"echo hi\"".to_string())),
+            startup: Some(StartupProbe::new(marker, 3)),
+        }
+    }
+
+    /// A fresh log dir per test (the log + its archives live inside it).
+    fn log_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("log dir");
+        dir
+    }
+
+    #[test]
+    fn signed_dll_init_failed_status() {
+        // 0xC0000142 (STATUS_DLL_INIT_FAILED) as the signed i32 an exit code
+        // is carried in.
+        assert_eq!(DLL_INIT_FAILED, -1_073_741_502);
+        assert_eq!(DLL_INIT_FAILED as u32, 0xC000_0142);
+        assert_eq!(format!("{:#x}", DLL_INIT_FAILED as u32), "0xc0000142");
+    }
+
+    #[test]
+    fn retry_predicate_matches_only_a_pre_marker_dll_init_failed() {
+        let dll = Exit::code(DLL_INIT_FAILED);
+        assert!(retryable(&dll, false, 1, 3), "the one retryable shape");
+        assert!(retryable(&dll, false, 2, 3), "the last allowed attempt");
+        // post-marker: the payload ran, never again
+        assert!(!retryable(&dll, true, 1, 3), "ready is terminal");
+        // budget
+        assert!(!retryable(&dll, false, 3, 3), "budget exhausted");
+        // every other terminal state
+        assert!(!retryable(&Exit::code(0), false, 1, 3));
+        assert!(!retryable(&Exit::code(1), false, 1, 3));
+        assert!(!retryable(&Exit::code(-1), false, 1, 3));
+        assert!(!retryable(&Exit::killed(DLL_INIT_FAILED), false, 1, 3), "explicit kill");
+        assert!(!retryable(&Exit::errored("spawn broke"), false, 1, 3), "Err results");
+    }
+
+    /// Feed `input` one byte at a time (every possible chunk boundary) and
+    /// return what reaches the log.
+    fn scrub_bytewise(marker: &[u8], input: &[u8]) -> (Vec<u8>, bool) {
+        let ready = Arc::new(AtomicBool::new(false));
+        let mut s = Scrubber::new(marker.to_vec(), ready.clone());
+        let mut out = Vec::new();
+        for b in input {
+            s.feed(std::slice::from_ref(b), &mut out);
+        }
+        s.finish(&mut out);
+        (out, ready.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn marker_scrubber_survives_a_split_at_every_byte() {
+        let m = marker("bg-42-deadbeef");
+        let input = b"head\x1ePIG_BASH_READY:bg-42-deadbeef\x1e\nbody line\ntail";
+        let (out, ready) = scrub_bytewise(&m, input);
+        assert!(ready, "the marker must publish readiness");
+        assert_eq!(out, b"headbody line\ntail", "only the marker is removed: {:?}", out);
+    }
+
+    #[test]
+    fn marker_scrubber_removes_only_the_first_marker_and_keeps_the_rest() {
+        let m = marker("tok");
+        let mut input = Vec::new();
+        input.extend_from_slice(b"before ");
+        input.extend(&m);
+        input.extend_from_slice(b" between ");
+        input.extend(&m);
+        input.extend_from_slice(b" after");
+        let (out, ready) = scrub_bytewise(&m, &input);
+        assert!(ready);
+        assert_eq!(
+            out,
+            b"before  between \x1ePIG_BASH_READY:tok\x1e\n after".to_vec(),
+            "bytes around the marker survive; only the FIRST marker goes"
+        );
+    }
+
+    #[test]
+    fn marker_scrubber_keeps_a_partial_marker_at_a_chunk_boundary() {
+        let m = marker("tok");
+        // a chunk ends exactly inside the marker: the retained prefix must
+        // not be written out early, and the unrelated bytes around it must
+        // not be truncated
+        let cut = m.len() - 3;
+        let input = [b"noise ".as_slice(), &m[..cut]].concat();
+        let ready = Arc::new(AtomicBool::new(false));
+        let mut s = Scrubber::new(m.clone(), ready.clone());
+        let mut out = Vec::new();
+        s.feed(&input, &mut out);
+        assert_eq!(out, b"noise ", "only the non-marker bytes stream: {:?}", out);
+        assert!(!ready.load(Ordering::SeqCst), "incomplete marker is not readiness");
+        // the rest arrives: now the marker completes and is removed
+        s.feed(&m[cut..], &mut out);
+        assert!(ready.load(Ordering::SeqCst));
+        assert_eq!(out, b"noise ", "the completed marker never reaches the log: {:?}", out);
+        // and an UNFINISHED marker at EOF is real output
+        s.feed(b"tail", &mut out);
+        s.finish(&mut out);
+        assert_eq!(out, b"noise tail");
+        assert!(ready.load(Ordering::SeqCst), "readiness is not revoked");
+    }
+
+    #[test]
+    fn marker_scrubber_passes_marker_like_bytes_through_after_readiness() {
+        let m = marker("tok");
+        let mut input = m.clone();
+        input.extend_from_slice(b"echo \x1ePIG_BASH_READY:tok\x1e\n");
+        let (out, ready) = scrub_bytewise(&m, &input);
+        assert!(ready);
+        assert_eq!(
+            out,
+            b"echo \x1ePIG_BASH_READY:tok\x1e\n".to_vec(),
+            "post-readiness bytes pass through unchanged"
+        );
+    }
+
+    #[test]
+    fn pre_marker_dll_failure_retries_exactly_to_the_budget() {
+        let _g = testbench::install(vec![
+            testbench::Attempt::failed(),
+            testbench::Attempt::failed(),
+            testbench::Attempt::failed(),
+        ]);
+        let dir = log_dir("pi-proc-retry-budget");
+        let log = dir.join("job.log");
+        let h = Handle::start(probe_spec(&log, marker("bg-1"))).expect("accepted");
+        let e = h.wait();
+        assert_eq!(e.code, DLL_INIT_FAILED, "the original failure after the budget: {e:?}");
+        assert!(!e.killed);
+        assert_eq!(testbench::remaining(), 0, "three attempts, exactly");
+        // the two failed attempts' evidence is archived, not discarded
+        assert!(dir.join("job.log.startup-failure-1.log").is_file(), "attempt 1 archived");
+        assert!(dir.join("job.log.startup-failure-2.log").is_file(), "attempt 2 archived");
+        // and the accepted attempt's log is clean (no failed-attempt bytes)
+        let body = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(body.is_empty(), "accepted attempt log must be its own: {body:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn post_marker_dll_failure_is_returned_and_never_retried() {
+        let _g = testbench::install(vec![
+            testbench::Attempt {
+                stderr: marker("bg-2"),
+                exit: Some((DLL_INIT_FAILED, Duration::from_millis(250))),
+                ..Default::default()
+            },
+            testbench::Attempt::failed(), // only reachable if we retried
+        ]);
+        let dir = log_dir("pi-proc-retry-post");
+        let log = dir.join("job.log");
+        let h = Handle::start(probe_spec(&log, marker("bg-2"))).expect("start");
+        let e = h.wait();
+        assert_eq!(e.code, DLL_INIT_FAILED, "{e:?}");
+        assert_eq!(testbench::remaining(), 1, "the payload ran: never a second attempt");
+        assert!(!dir.join("job.log.startup-failure-1.log").is_file(), "nothing archived");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn terminal_exit_drains_queued_marker_bytes_before_classifying() {
+        // The exit wins the race; the marker reaches the stderr pump 200 ms
+        // LATER. A classifier that read readiness without draining would see
+        // ready=false and re-run a payload that already ran.
+        let mut err = b"early ".to_vec();
+        err.extend(&marker("bg-3"));
+        err.extend_from_slice(b"late\n");
+        let _g = testbench::install(vec![
+            testbench::Attempt {
+                stderr: err,
+                stderr_delay: Duration::from_millis(200),
+                exit: Some((DLL_INIT_FAILED, Duration::ZERO)),
+                ..Default::default()
+            },
+            testbench::Attempt::failed(),
+        ]);
+        let dir = log_dir("pi-proc-retry-drain");
+        let log = dir.join("job.log");
+        let h = Handle::start(probe_spec(&log, marker("bg-3"))).expect("start");
+        let e = h.wait();
+        assert_eq!(e.code, DLL_INIT_FAILED, "{e:?}");
+        assert_eq!(testbench::remaining(), 1, "drained readiness wins: no re-run");
+        // the queued bytes were drained into the log, marker stripped
+        let body = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(body.contains("early late"), "drained output: {body:?}");
+        assert!(!body.contains("PIG_BASH_READY"), "marker scrubbed: {body:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_timeout_kills_and_reports_without_retrying() {
+        let _g = testbench::install(vec![
+            testbench::Attempt::running(),
+            testbench::Attempt::failed(), // a timeout must never reach it
+        ]);
+        let dir = log_dir("pi-proc-retry-timeout");
+        let log = dir.join("job.log");
+        let started = Instant::now();
+        let err = match Handle::start(probe_spec(&log, marker("bg-4"))) {
+            Ok(_) => panic!("no handshake within the budget must be a startup error"),
+            Err(e) => e,
+        };
+        assert!(err.contains("startup handshake timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5), "bounded: {:?}", started.elapsed());
+        assert_eq!(testbench::kills(), 1, "the unhandshaken process is killed");
+        assert_eq!(testbench::remaining(), 1, "a startup timeout is never retried");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unobservable_stderr_disarms_the_probe() {
+        // No stderr pipe → no handshake is possible; waiting for a marker
+        // that cannot arrive would kill a healthy job at the timeout.
+        let _g = testbench::install(vec![testbench::Attempt { omit_stderr: true, ..Default::default() }]);
+        let dir = log_dir("pi-proc-retry-nostderr");
+        let log = dir.join("job.log");
+        let started = Instant::now();
+        let h = Handle::start(probe_spec(&log, marker("bg-5"))).expect("start");
+        assert!(started.elapsed() < Duration::from_millis(500), "no wait without a probe");
+        assert_eq!(testbench::kills(), 0, "never killed for a missing marker");
+        h.kill();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unprobed_spec_never_waits() {
+        // Everything outside Windows Git Bash: one attempt, no handshake
+        // wait, byte-for-byte the old behavior.
+        let _g = testbench::install(vec![testbench::Attempt::running()]);
+        let dir = log_dir("pi-proc-retry-unprobed");
+        let log = dir.join("job.log");
+        let mut spec = probe_spec(&log, marker("bg-6"));
+        spec.startup = None;
+        let started = Instant::now();
+        let h = Handle::start(spec).expect("start");
+        assert!(started.elapsed() < Duration::from_millis(500), "unprobed returns at once");
+        assert_eq!(testbench::kills(), 0);
+        h.kill();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_pre_start_failures_then_success_recover() {
+        let ok = testbench::Attempt {
+            stdout: b"RECOVERED\n".to_vec(),
+            exit: Some((0, Duration::ZERO)),
+            ..Default::default()
+        };
+        let _g = testbench::install(vec![
+            testbench::Attempt::failed(),
+            testbench::Attempt::failed(),
+            ok,
+        ]);
+        let dir = log_dir("pi-proc-retry-recover");
+        let log = dir.join("job.log");
+        let h = Handle::start(probe_spec(&log, marker("bg-7"))).expect("start");
+        let e = h.wait();
+        assert_eq!(e.code, 0, "recovered: {e:?}");
+        assert_eq!(testbench::remaining(), 0, "two failures, then the success");
+        assert!(dir.join("job.log.startup-failure-1.log").is_file(), "attempt 1 archived");
+        assert!(dir.join("job.log.startup-failure-2.log").is_file(), "attempt 2 archived");
+        // the accepted attempt's log holds ONLY its own output
+        let body = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(body, "RECOVERED\n", "no failed-attempt bytes leak forward: {body:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The Git Bash path on this host, or `None` when this machine cannot
+    /// run the handshake at all (no Git Bash / no shell) — a test then skips
+    /// instead of failing, because the probe only exists for Windows Git
+    /// Bash confined spawns.
+    #[cfg(windows)]
+    fn git_bash_or_skip() -> Option<String> {
+        let shell = crate::runner::shell::resolve().ok()?;
+        let n = shell.replace('/', "\\").to_lowercase();
+        (n.ends_with("\\bash.exe") && n.split('\\').any(|c| c == "git")).then_some(shell)
+    }
+
+    /// End-to-end on a Windows host that has Git Bash: the payload's own
+    /// `printf` must produce exactly our marker bytes, the pump must scrub
+    /// them, and the job must be returned handshaken. Skipped (not failed)
+    /// without Git Bash or without a working mxc backend — the probe only
+    /// exists for Windows Git Bash confined spawns.
+    #[cfg(windows)]
+    #[test]
+    fn git_bash_handshake_end_to_end() {
+        // No scripted attempt may be in flight while this spawns for real.
+        let _lock = testbench::serialize();
+        let Some(shell) = git_bash_or_skip() else {
+            eprintln!("SKIP: Git Bash not available on this host");
+            return;
+        };
+        let dir = log_dir("pi-proc-retry-e2e");
+        let cwd = dir.to_string_lossy().into_owned();
+        let log = dir.join("job.log");
+        let tok = format!("e2e-{}", std::process::id());
+        let payload = format!(
+            "printf '\\036PIG_BASH_READY:{tok}\\036\\n' >&2 || exit 96; echo E2E_OK"
+        );
+        let argv = vec![shell, "-c".into(), payload];
+        let roots = vec![cwd.clone()];
+        let req = request::build_request(&argv, &cwd, &[], &roots);
+        let probe = StartupProbe::new(marker(&tok), 3);
+        let spec = Spec {
+            argv,
+            cwd,
+            env_extra: vec![],
+            log_path: log.to_string_lossy().into_owned(),
+            request: Some(req),
+            startup: Some(probe.clone()),
+        };
+        let started = Instant::now();
+        let h = match Handle::start(spec) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("SKIP: confined spawn unavailable: {e}");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+        };
+        assert!(probe.is_ready(), "the real printf must satisfy the probe");
+        let e = h.wait();
+        assert_eq!(e.code, 0, "{e:?}");
+        assert!(
+            started.elapsed() < STARTUP_TIMEOUT + DRAIN_TIMEOUT,
+            "handshake must arrive inside the budget: {:?}",
+            started.elapsed()
+        );
+        let body = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(body.contains("E2E_OK"), "{body:?}");
+        assert!(!body.contains("PIG_BASH_READY"), "the marker never reaches the log: {body:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Doc integration case 2: output and a NONZERO status after the
+    /// handshake — returned as-is, never retried, marker scrubbed, in both
+    /// confined modes (read-only and workspace-write).
+    #[cfg(windows)]
+    #[test]
+    fn git_bash_handshake_keeps_a_nonzero_status_and_never_retries() {
+        let _lock = testbench::serialize();
+        let Some(shell) = git_bash_or_skip() else {
+            eprintln!("SKIP: Git Bash not available on this host");
+            return;
+        };
+        for mode in [crate::policy::Mode::Readonly, crate::policy::Mode::WorkspaceWrite] {
+            let dir = log_dir(&format!("pi-proc-once-{}", mode.as_str()));
+            let cwd = dir.to_string_lossy().into_owned();
+            let log = dir.join("job.log");
+            let tok = format!("once-{}-{}", mode.as_str(), std::process::id());
+            let payload = format!(
+                "printf '\\036PIG_BASH_READY:{tok}\\036\\n' >&2 || exit 96; echo ONCE_OK; exit 7"
+            );
+            let argv = vec![shell.clone(), "-c".into(), payload];
+            let roots = crate::policy::writable_roots(mode, &cwd, &[]);
+            let req = request::build_request(&argv, &cwd, &[], &roots);
+            let probe = StartupProbe::new(marker(&tok), 3);
+            let spec = Spec {
+                argv,
+                cwd,
+                env_extra: vec![],
+                log_path: log.to_string_lossy().into_owned(),
+                request: Some(req),
+                startup: Some(probe.clone()),
+            };
+            let h = match Handle::start(spec) {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("SKIP: confined spawn unavailable ({mode:?}): {e}");
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return;
+                }
+            };
+            let e = h.wait();
+            assert_eq!(e.code, 7, "{mode:?}: status after the handshake: {e:?}");
+            assert!(probe.is_ready(), "{mode:?}: handshaken");
+            let body = std::fs::read_to_string(&log).unwrap_or_default();
+            assert_eq!(
+                body.matches("ONCE_OK").count(),
+                1,
+                "{mode:?}: the payload ran exactly once: {body:?}"
+            );
+            assert!(!body.contains("PIG_BASH_READY"), "{mode:?}: marker scrubbed: {body:?}");
+            assert!(
+                !dir.join("job.log.startup-failure-1.log").is_file(),
+                "{mode:?}: a post-handshake nonzero exit is never retried"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Doc integration case 6: a large immediate payload on BOTH streams —
+    /// no pipe deadlock, no lost bytes, marker still scrubbed.
+    #[cfg(windows)]
+    #[test]
+    fn git_bash_handshake_survives_a_large_payload() {
+        let _lock = testbench::serialize();
+        let Some(shell) = git_bash_or_skip() else {
+            eprintln!("SKIP: Git Bash not available on this host");
+            return;
+        };
+        let dir = log_dir("pi-proc-large");
+        let cwd = dir.to_string_lossy().into_owned();
+        let log = dir.join("job.log");
+        let tok = format!("large-{}", std::process::id());
+        // pure bash builtins: 256 KiB of 'q' on EACH stream
+        const REPS: u32 = 256;
+        const CHARS: usize = 1024;
+        let payload = format!(
+            "printf '\\036PIG_BASH_READY:{tok}\\036\\n' >&2 || exit 96; \
+             s=$(printf 'q%.0s' {{1..{CHARS}}}); \
+             for ((i=0;i<{REPS};i++)); do printf '%s' \"$s\"; done; \
+             for ((i=0;i<{REPS};i++)); do printf '%s' \"$s\" >&2; done"
+        );
+        let argv = vec![shell, "-c".into(), payload];
+        let roots = crate::policy::writable_roots(crate::policy::Mode::WorkspaceWrite, &cwd, &[]);
+        let req = request::build_request(&argv, &cwd, &[], &roots);
+        let probe = StartupProbe::new(marker(&tok), 3);
+        let spec = Spec {
+            argv,
+            cwd,
+            env_extra: vec![],
+            log_path: log.to_string_lossy().into_owned(),
+            request: Some(req),
+            startup: Some(probe.clone()),
+        };
+        let started = Instant::now();
+        let h = match Handle::start(spec) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("SKIP: confined spawn unavailable: {e}");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+        };
+        let e = h.wait();
+        assert_eq!(e.code, 0, "{e:?}");
+        assert!(probe.is_ready(), "handshaken");
+        let body = std::fs::read(&log).unwrap();
+        let want = REPS as usize * CHARS;
+        assert_eq!(
+            body.iter().filter(|&&b| b == b'q').count(),
+            want * 2,
+            "every byte of both streams reaches the log"
+        );
+        let m = marker(&tok);
+        assert!(!body.windows(m.len()).any(|w| w == m), "the marker never reaches the log");
+        assert!(started.elapsed() < Duration::from_secs(30), "no pipe deadlock: {:?}", started.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

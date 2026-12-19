@@ -188,6 +188,9 @@ fn run(job: &Job) -> i32 {
         env_extra: env,
         log_path: log_path.clone(),
         request,
+        // The in-WSL runner never takes the host's MSYS handshake: its
+        // confined spawn is a Linux one and its bare spawn has no request.
+        startup: None,
     };
     let handle = match proc::Handle::start(spec) {
         Ok(h) => h,

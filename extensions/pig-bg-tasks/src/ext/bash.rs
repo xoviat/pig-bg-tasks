@@ -176,7 +176,7 @@ fn bash_execute(ctx: &Context, params: Value) -> ToolResult {
     let spec = match if wsl {
         crate::wsl::build_spec(&rc.mode, &cwd, &command, &log_path, &converged, &id)
     } else {
-        build_spec(&rc.mode, &cwd, &command, &log_path, &converged)
+        build_spec(&rc.mode, &cwd, &command, &log_path, &converged, &id)
     } {
         Ok(s) => s,
         Err(e) => {
@@ -257,15 +257,23 @@ fn with_notes(text: &str, notes: &str) -> String {
     }
 }
 
+/// Startup attempts for a probed job: the initial spawn plus two retries
+/// (docs/MSYS_DLL_INIT_RETRY.md §3).
+const STARTUP_MAX_ATTEMPTS: u32 = 3;
+
 /// Assemble the spawn: resolved shell, log path, and — for confined modes —
 /// the bound epoch's policy. No host work, never blocks (convergence already
 /// happened). Every failure REFUSES the command (fail-closed, never bare).
+///
+/// `job_id` seeds the startup handshake token for the eligible (Windows Git
+/// Bash, confined) case; it is unused otherwise.
 fn build_spec(
     mode: &Mode,
     cwd: &str,
     command: &str,
     log_path: &str,
     converged: &ConvergeState,
+    job_id: &str,
 ) -> Result<Spec, String> {
     let shell = match shell::resolve() {
         Ok(s) => s,
@@ -291,6 +299,7 @@ fn build_spec(
         },
         log_path: log_path.to_string(),
         request: None,
+        startup: None,
     };
     if !crate::policy::is_confined(*mode) {
         return Ok(spec); // danger-full-access: bare (explicit escape hatch)
@@ -298,9 +307,100 @@ fn build_spec(
     if select(0).kind == crate::runner::Kind::Unavailable {
         return Err(ErrUnavailable { detail: String::new() }.to_string());
     }
+
+    // Pre-start handshake + bounded retry for a Windows Git Bash job — the
+    // ONLY place that decides eligibility (docs/MSYS_DLL_INIT_RETRY.md):
+    // confined host spawn, `[shell, -c, payload]` shape (this is exactly the
+    // argv built above), and this host's Git Bash. Everything else — bare,
+    // WSL, non-Windows hosts, any other shell — keeps the plain payload and
+    // a single attempt.
+    if startup_probe_eligible(&spec.argv[0]) {
+        let token = startup_token(job_id);
+        // The request must be built from the INSTRUMENTED argv, so the
+        // payload changes before `build_request` below.
+        spec.argv[2] = instrumented_payload(&token, command);
+        spec.startup = Some(proc::StartupProbe::new(
+            startup_marker(&token),
+            STARTUP_MAX_ATTEMPTS,
+        ));
+        // At-most-once: an inherited `BASH_ENV`/`ENV` hook would run BEFORE
+        // the marker (bash sources it for a noninteractive shell), so a
+        // retry could execute it twice. Empty values suppress the hooks for
+        // this automation shell — the payload itself never needs them, and
+        // no blind pre-marker retry may coexist with an arbitrary startup
+        // hook that runs first.
+        spec.env_extra.push(("BASH_ENV".to_string(), String::new()));
+        spec.env_extra.push(("ENV".to_string(), String::new()));
+    }
+
     let roots = crate::policy::writable_roots(*mode, &converged.workspace, &converged.extras);
     spec.request = Some(request::build_request(&spec.argv, cwd, &spec.env_extra, &roots));
     Ok(spec)
+}
+
+/// Is this the shell the MSYS `0xC0000142` startup retry exists for? A
+/// Windows host AND Git for Windows' `bash.exe` — a `bash.exe` under a
+/// directory named `git` (the standard `Git\{bin,usr\bin,mingw64\bin}`
+/// layout wherever the install lives). MSYS2, Cygwin, the WSL alias and
+/// `brush.exe` never match, so the handshake is instrumented only where the
+/// observed failure (and the builtins it needs) actually apply.
+fn startup_probe_eligible(shell_path: &str) -> bool {
+    if !cfg!(windows) {
+        return false; // the failure and this whole retry are Windows-only
+    }
+    let n = shell_path.replace('/', "\\").to_lowercase();
+    n.ends_with("\\bash.exe") && n.split('\\').any(|part| part == "git")
+}
+
+/// The payload prefix: a bash-builtin-only handshake on stderr, then the
+/// original payload on the SAME line (payload line numbers unchanged).
+///
+/// - `printf` and `>&2` are builtins: no external MSYS process, so it runs
+///   even inside the DLL-init-failure window this exists for;
+/// - the marker goes to stderr, not to a file: read-only mode needs no new
+///   writable path and no policy exception;
+/// - `|| exit 96`: without a marker the payload must not run (a payload
+///   that ran without a handshake can never be retried safely).
+fn instrumented_payload(token: &str, command: &str) -> String {
+    format!("printf '\\036PIG_BASH_READY:{token}\\036\\n' >&2 || exit 96; {command}")
+}
+
+/// The exact bytes the payload's `printf` writes: RS + `PIG_BASH_READY:` +
+/// token + RS + newline. `\036` (ASCII RS) does not occur in ordinary
+/// output, and the job-unique token keeps one job's marker from satisfying
+/// another's.
+fn startup_marker(token: &str) -> Vec<u8> {
+    let mut m = Vec::with_capacity(32 + token.len());
+    m.push(0x1e);
+    m.extend_from_slice(b"PIG_BASH_READY:");
+    m.extend_from_slice(token.as_bytes());
+    m.push(0x1e);
+    m.push(b'\n');
+    m
+}
+
+/// A shell-safe handshake token unique per JOB (not per machine or per
+/// extension process): the sanitized job id plus randomness. The marker is a
+/// correctness token, not a security secret.
+fn startup_token(job_id: &str) -> String {
+    let mut b = [0u8; 8];
+    let rand = if getrandom::fill(&mut b).is_ok() {
+        u64::from_le_bytes(b)
+    } else {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
+    };
+    let mut id = String::with_capacity(job_id.len());
+    for c in job_id.chars() {
+        id.push(if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+            c
+        } else {
+            '_'
+        });
+    }
+    format!("{id}-{rand:016x}")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -567,26 +667,192 @@ mod tests {
                 "echo hi",
                 "gate-test.log",
                 &state(mode),
+                "bg-gate",
             )
             .expect("spec builds")
         };
 
         let ww = build(Mode::WorkspaceWrite);
-        assert_eq!(
-            ww.env_extra,
-            vec![("GH_TOKEN".to_string(), "gate-test-token".to_string())],
-            "workspace-write carries the token"
+        assert!(
+            ww.env_extra
+                .iter()
+                .any(|(k, v)| k == "GH_TOKEN" && v == "gate-test-token"),
+            "workspace-write carries the token: {:?}",
+            ww.env_extra
         );
 
         let ro = build(Mode::Readonly);
-        assert!(ro.env_extra.is_empty(), "read-only must stay tokenless");
+        assert!(
+            !ro.env_extra.iter().any(|(k, _)| k == "GH_TOKEN"),
+            "read-only must stay tokenless"
+        );
 
         let df = build(Mode::DangerFullAccess);
         assert!(
-            df.env_extra.is_empty(),
+            !df.env_extra.iter().any(|(k, _)| k == "GH_TOKEN"),
             "bare needs no injection (wincred works natively)"
         );
 
         std::env::remove_var("GH_TOKEN");
+    }
+
+    // ---- MSYS startup handshake (docs/MSYS_DLL_INIT_RETRY.md) ----------
+
+    /// Only Git for Windows' `bash.exe` is eligible: the handshake is
+    /// instrumented for the shell whose `0xC0000142` startup failure this
+    /// retries, and for no other host/shell combination.
+    #[test]
+    fn only_windows_git_bash_is_handshake_eligible() {
+        // the Git for Windows layouts, wherever the install lives
+        assert!(startup_probe_eligible(r"C:\Program Files\Git\bin\bash.exe"));
+        assert!(startup_probe_eligible(r"C:\Program Files\Git\usr\bin\bash.exe"));
+        assert!(startup_probe_eligible(r"C:\Users\x\AppData\Local\Programs\Git\bin\bash.exe"));
+        assert!(startup_probe_eligible("D:/tools/Git/mingw64/bin/bash.exe"));
+        // other bash implementations
+        assert!(!startup_probe_eligible(r"C:\msys64\usr\bin\bash.exe"), "MSYS2 ≠ Git Bash");
+        assert!(!startup_probe_eligible(r"C:\cygwin64\bin\bash.exe"), "Cygwin ≠ Git Bash");
+        assert!(!startup_probe_eligible(r"C:\Windows\System32\bash.exe"), "WSL alias");
+        assert!(!startup_probe_eligible(r"C:\Program Files\Git\cmd\git.exe"), "not bash");
+        assert!(!startup_probe_eligible(r"C:\bin\brush.exe"), "not bash");
+        assert!(!startup_probe_eligible("/usr/bin/bash"), "a Unix path is never eligible");
+        // a `git` FILE component must not count (only a directory)
+        assert!(!startup_probe_eligible(r"C:\tools\git.exe\bash.exe"));
+        // and the gate itself is Windows-only, whatever the path says
+        if !cfg!(windows) {
+            assert!(!startup_probe_eligible(r"C:\Program Files\Git\bin\bash.exe"));
+        }
+    }
+
+    #[test]
+    fn handshake_payload_is_a_builtin_prefix_on_the_same_line() {
+        let tok = "bg-7-0123456789abcdef";
+        assert_eq!(
+            instrumented_payload(tok, "echo hi"),
+            "printf '\\036PIG_BASH_READY:bg-7-0123456789abcdef\\036\\n' >&2 || exit 96; echo hi"
+        );
+        // multi-line payloads keep their line numbers (prefix is one line)
+        let multi = instrumented_payload(tok, "echo one\necho two");
+        assert_eq!(multi.matches('\n').count(), 1, "no line added: {multi:?}");
+        assert!(multi.ends_with("; echo one\necho two"));
+        // the marker the pump must find is exactly what printf emits
+        assert_eq!(
+            startup_marker(tok),
+            b"\x1ePIG_BASH_READY:bg-7-0123456789abcdef\x1e\n".to_vec()
+        );
+    }
+
+    #[test]
+    fn handshake_tokens_are_shell_safe_and_job_unique() {
+        let a = startup_token("bg-42");
+        let b = startup_token("bg-42");
+        assert!(a.starts_with("bg-42-"), "{a}");
+        assert_ne!(a, b, "two jobs never share a token");
+        assert!(
+            a.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')),
+            "shell-safe: {a}"
+        );
+        // an odd job id still yields a shell-safe token (single quotes only)
+        let odd = startup_token("job id/with'quote");
+        assert!(
+            odd.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')),
+            "{odd}"
+        );
+        assert!(odd.starts_with("job_id_with_quote-"), "{odd}");
+    }
+
+    /// The full wiring for the eligible case: instrumented payload carried by
+    /// the REQUEST (not just the spec), a matching probe, and the pre-marker
+    /// startup hooks suppressed. Skipped — not failed — when this machine
+    /// has no Git Bash or no resolvable shell.
+    #[test]
+    fn confined_git_bash_job_gets_the_probe_and_the_instrumented_request() {
+        if !cfg!(windows) {
+            return; // the handshake exists for Windows Git Bash only
+        }
+        let Ok(shell) = shell::resolve() else {
+            eprintln!("SKIP: no shell resolved");
+            return;
+        };
+        if !startup_probe_eligible(&shell) {
+            eprintln!("SKIP: Git Bash not installed ({shell})");
+            return;
+        }
+        let state = ConvergeState {
+            mode: Mode::WorkspaceWrite,
+            workspace: crate::policy::canonical(r"C:\ws"),
+            temp: std::env::temp_dir().to_string_lossy().into_owned(),
+            extras: vec![],
+        };
+        let spec = build_spec(
+            &Mode::WorkspaceWrite,
+            r"C:\ws",
+            "echo hi",
+            "probe-wire.log",
+            &state,
+            "bg-99",
+        )
+        .expect("spec builds");
+
+        let probe = spec.startup.as_ref().expect("Git Bash job must carry the probe");
+        assert_eq!(probe.max_attempts, STARTUP_MAX_ATTEMPTS, "initial attempt + two retries");
+
+        let payload = &spec.argv[2];
+        assert!(
+            payload.starts_with("printf '\\036PIG_BASH_READY:"),
+            "builtin handshake prefix: {payload}"
+        );
+        assert!(payload.ends_with("; echo hi"), "payload preserved: {payload}");
+
+        // the probe's marker is exactly the bytes the payload will emit
+        let tok = payload
+            .split("PIG_BASH_READY:")
+            .nth(1)
+            .and_then(|s| s.split("\\036").next())
+            .expect("token in payload");
+        assert!(tok.starts_with("bg-99-"), "job-unique token: {tok}");
+        assert_eq!(probe.marker, startup_marker(tok));
+
+        // the request (what actually spawns) carries the instrumented argv
+        let req = spec.request.expect("confined request");
+        assert!(req.command.contains("PIG_BASH_READY"), "request built after instrumentation: {}", req.command);
+        assert!(req.command.contains("echo hi"), "payload intact");
+
+        // pre-marker startup hooks are suppressed for this job
+        for hook in ["BASH_ENV", "ENV"] {
+            assert!(
+                spec.env_extra.iter().any(|(k, v)| k == hook && v.is_empty()),
+                "{hook} must be suppressed: {:?}",
+                spec.env_extra
+            );
+        }
+    }
+
+    /// The ineligible cases keep the plain payload and no probe — the retry
+    /// machinery must stay invisible to them.
+    #[test]
+    fn ineligible_jobs_keep_the_plain_payload() {
+        let state = |mode: Mode| ConvergeState {
+            mode,
+            workspace: crate::policy::canonical(r"C:\ws"),
+            temp: std::env::temp_dir().to_string_lossy().into_owned(),
+            extras: vec![],
+        };
+        // danger-full-access is bare: no probe, no instrumentation
+        let bare = build_spec(
+            &Mode::DangerFullAccess,
+            r"C:\ws",
+            "echo hi",
+            "ineligible-bare.log",
+            &state(Mode::DangerFullAccess),
+            "bg-bare",
+        )
+        .expect("spec builds");
+        assert!(bare.startup.is_none(), "bare never probes");
+        assert_eq!(bare.argv[2], "echo hi", "payload untouched");
+        assert!(bare.request.is_none(), "bare takes no request");
+        assert!(
+            !bare.env_extra.iter().any(|(k, _)| k == "BASH_ENV"),
+            "no hook suppression without a probe"
+        );
     }
 }

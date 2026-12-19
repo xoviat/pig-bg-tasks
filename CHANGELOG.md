@@ -1,5 +1,59 @@
 # Changelog
 
+## [0.3.10] - 2026-12-19
+
+- **Windows Git Bash: a transient MSYS `STATUS_DLL_INIT_FAILED (0xC0000142)` startup failure no
+  longer fails the job — it is retried, safely** (`core/src/runner/proc.rs`, `src/ext/bash.rs`;
+  design, evidence and the runtime follow-up: `docs/MSYS_DLL_INIT_RETRY.md`). Git for Windows
+  `2.98.0.rc0` / MSYS `3.6.12-2fa60dfe` reproduced it in fresh-container soaks at iterations 26
+  and 117: `bash.exe` exits ~223 ms after process creation during its own DLL initialization,
+  before bash runs anything. The fix is a per-job **startup handshake**, which is what makes a
+  pre-start retry provably safe (a retry must never re-run a payload that already ran):
+  1. **The payload announces itself before it runs** (`build_spec`, eligible jobs only):
+     `printf '\036PIG_BASH_READY:<job-token>\036\n' >&2 || exit 96; <payload>` — bash builtins
+     only (no external MSYS process, so it runs inside the failure window), on stderr (no new
+     writable path, read-only mode unchanged), on the same line (payload line numbers unchanged),
+     and `|| exit 96` keeps the payload from running at all when the marker cannot be emitted.
+     The token is the job id plus randomness — unique per job, so one job's marker can never
+     satisfy another's.
+  2. **Eligibility is deliberately narrow**: Windows host + confined spawn + ordinary host bash
+     job (not `wsl`) + the resolved shell being Git for Windows' `bash.exe` (a `bash.exe` under a
+     `git` directory — the `Git\{bin,usr\bin,mingw64\bin}` layout wherever the install lives).
+     Bare (`danger-full-access`), WSL, MSYS2/Cygwin/`brush.exe` and every non-Windows host keep
+     the plain payload and a single attempt: the retry machinery is invisible to them.
+  3. **A marker-aware stderr pump** removes only the first exact marker — split across reads,
+     partial markers retained at chunk boundaries, everything else streamed unchanged and never
+     line-buffered — and publishes readiness the moment it does.
+  4. **The retry state machine lives in `Handle::start_confined`**, below both the foreground and
+     the background caller: three total attempts (each a fresh `ContainerRequest` spawn, hence a
+     fresh process/container layout), retrying ONLY
+     `!ready && !killed && err.is_none() && code == -1073741502 (0xC0000142) && attempts left`.
+     Any other status, an `Err`, an explicit kill, the 5 s startup timeout or an exhausted budget
+     is terminal. On a terminal exit **both output pumps are drained before readiness is
+     classified** (a fast command can print the marker and run its payload while the exit watcher
+     wins the race), and an unknown readiness — a pipe still held open — is never retried:
+     at-most-once beats recovery. Result classification is untouched.
+  5. **A failed attempt never contaminates the accepted attempt's log**: every attempt starts
+     from a truncated final log, a retryable failure is renamed to
+     `<log>.startup-failure-<n>.log` (preserving the mxc launcher's `0xC0000142` diagnostic), and
+     one `startup_retry` debug record (log/job id, attempt, pid, signed + hex status — no payload,
+     no environment) marks each retry. The startup timeout kills the tree, drains its pipes and
+     returns a startup error instead of leaking an unregistered job; a job whose stderr is not
+     observable disarms the probe rather than waiting for a marker that can never arrive.
+  6. **`BASH_ENV`/`ENV` are suppressed (empty) for a probed job**: an inherited startup hook runs
+     before the marker, so a blind pre-marker retry could execute it twice — no retry may coexist
+     with an arbitrary startup hook that runs first.
+  7. **Tests** (+16 in `core`, +5 in the extension): signed status conversion; the retry predicate
+     against kills, `Err`, every other status, an exhausted budget and `ready`; the marker parser
+     fed one byte at a time (every possible chunk boundary); byte preservation around the marker
+     (only the first marker goes); drain-before-classify; exactly-three-attempts; two-failures-then-
+     success; log archiving; the startup timeout; the probe disarming; the eligibility/payload/
+     token wiring; and real confined Git Bash runs — end-to-end echo, a nonzero status in
+     read-only **and** workspace-write with the payload asserted to run exactly once, and 512 KiB
+     of immediate output on both streams with no lost bytes and no pipe deadlock. A test-only
+     spawn adapter (compiled only under `cfg(test)` — no environment-variable fault switch in
+     the production spawn path) scripts the attempt sequences deterministically.
+
 ## [0.3.9] - 2026-12-19
 
 - **WSL jobs: `apt-get install` works under `danger-full-access`, `cargo install/check/build`

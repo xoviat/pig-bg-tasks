@@ -297,6 +297,10 @@ pub fn build_spec(
         env_extra,
         log_path: log_path.to_string(),
         request: None, // ONE confinement, and it is inside WSL
+        // No startup probe: the MSYS `0xC0000142` retry is a Windows HOST
+        // Git Bash concern (docs/MSYS_DLL_INIT_RETRY.md); a `wsl` job's
+        // spawn is `wsl.exe`, and the in-distro runner is a Linux spawn.
+        startup: None,
     })
 }
 
