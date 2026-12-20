@@ -1,4 +1,4 @@
-//! `wsl` bash jobs — the Windows side of the `wsl=true` parameter.
+//! `wsl` bash jobs — the Windows side of the `run_in_wsl=true` parameter.
 //!
 //! One spawn on the host, **bare**: `wsl.exe -- sh <bootstrap>`, with the
 //! job payload in `PIG_WSL_PAYLOAD`. There is exactly ONE confinement and it
@@ -52,7 +52,7 @@ pub fn supported() -> bool {
 /// The fail-closed refusal for a non-Windows host (consumes nothing: no
 /// resolve_call, no convergence, no spawn).
 pub fn unsupported_error() -> String {
-    "REFUSED: wsl=true runs the command inside Windows Subsystem for Linux and is only \
+    "REFUSED: run_in_wsl=true runs the command inside Windows Subsystem for Linux and is only \
      available on a Windows host; the command was NOT executed."
         .to_string()
 }

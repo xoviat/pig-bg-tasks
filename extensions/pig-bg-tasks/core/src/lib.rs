@@ -25,7 +25,7 @@
 //! - [`link`] — the parent/child session link (AF_UNIX);
 //! - [`escalate`] — denial-first escalation ladder and ledger;
 //! - [`classify`] — exit/output classification (denials, runner failures);
-//! - [`wsl`] — the `wsl=true` bash jobs: Windows-side job construction
+//! - [`wsl`] — the `run_in_wsl=true` bash jobs: Windows-side job construction
 //!   (path translation, payload, bootstrap) and the in-WSL runner bin.
 
 pub mod bg;

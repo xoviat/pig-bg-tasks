@@ -14,8 +14,8 @@ via `mxc-sdk` 1.1.0 on crates.io) instead of running bare.
 - **One composed `bash` tool** — sandbox params (`sandbox_permissions`, `justification`) and bg
   params (`run_in_background`, `timeout`, `description`) in a single tool with one execute path.
   Every spawn — foreground, quick-window, background — goes through the same spec builder; the only
-  unconfined path is an explicit `danger-full-access`. On Windows, `wsl=true` moves the command into
-  a WSL distro under the same mode ([below](#running-inside-wsl-wsltrue)).
+  unconfined path is an explicit `danger-full-access`. On Windows, `run_in_wsl=true` moves the command into
+  a WSL distro under the same mode ([below](#running-inside-wsl-run_in_wsltrue)).
 - **Permission modes** with fail-closed confinement, denial-first escalation and denial
   classification ([below](#how-the-sandbox-works)).
 - **`/sandbox [mode]`** — inspect or switch the mode process-wide.
@@ -76,7 +76,7 @@ Rules that are easy to get wrong (full recipe: **`TESTING.md`**):
 
 | tool | notes |
 |---|---|
-| `bash` | composed: sandbox params (`sandbox_permissions`, `justification`) + bg params (`run_in_background`, `timeout`, `description`) + `wsl` (Windows: run inside WSL under the same mode). Denial-first escalation. 2 s quick-completion window (then live streaming); timeout auto-background (default 45 s) is **interactive-only** — in print/RPC the command runs out. A **foreground timeout above 5 min (300 s) is refused** (fail-closed, before the denial ledger) — long runs must use `run_in_background=true`. |
+| `bash` | composed: sandbox params (`sandbox_permissions`, `justification`) + bg params (`run_in_background`, `timeout`, `description`) + `run_in_wsl` (Windows: run inside WSL under the same mode). Denial-first escalation. 2 s quick-completion window (then live streaming); timeout auto-background (default 45 s) is **interactive-only** — in print/RPC the command runs out. A **foreground timeout above 5 min (300 s) is refused** (fail-closed, before the denial ledger) — long runs must use `run_in_background=true`. |
 | `bg_list` | running first, then recent terminal (lazy eviction of notified jobs). |
 | `bg_output` | meta + last 32 KiB + log path; latches the completion notification. |
 | `bg_stop` | Job-object terminate (whole tree) + bounded wait; latches silently first, returns real outcome. |
@@ -146,9 +146,9 @@ Bubblewrap on Linux, Seatbelt on macOS; there is no long-lived sandbox:
    tree; confined spawns die through the mxc process handle (Windows terminate is immediate; no
    SIGTERM).
 
-### Running inside WSL (`wsl=true`)
+### Running inside WSL (`run_in_wsl=true`)
 
-On Windows the `bash` tool takes `wsl=true`: the command runs **inside a WSL distro** under the
+On Windows the `bash` tool takes `run_in_wsl=true`: the command runs **inside a WSL distro** under the
 same permission mode. There is exactly one confinement, and it is on the Linux side — the host
 spawns `wsl.exe … sh <bootstrap>` **bare**, and the bootstrap is job setup, not policy:
 
@@ -388,7 +388,7 @@ on a failure that ran nothing, a confined **Windows Git Bash** spawn now gets a 
   **pre-marker** `0xC0000142` exit (payload never ran) is retried — at most three attempts, each a
   fresh spawn with a fresh process/container layout. Once the marker is observed the command is
   never run again automatically.
-- **Narrow eligibility.** Windows host + confined spawn + ordinary host bash job (not `wsl=true`)
+- **Narrow eligibility.** Windows host + confined spawn + ordinary host bash job (not `run_in_wsl=true`)
   + the resolved shell being Git for Windows' `bash.exe`. Bare (`danger-full-access`), WSL, and
   every other shell/host take exactly one attempt and never wait.
 - **Order matters.** On a terminal exit both output pumps are drained *before* readiness is

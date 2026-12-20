@@ -55,7 +55,7 @@ Apply only when all of these are true:
 
 - the host is Windows;
 - the spawn is confined through `mxc_sdk::v1::spawn`;
-- this is an ordinary host bash job, not `wsl=true`;
+- this is an ordinary host bash job, not `run_in_wsl=true`;
 - the command has the existing `[shell, "-c", payload]` shape.
 
 Do not add the handshake or retry to:

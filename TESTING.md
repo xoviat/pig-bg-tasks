@@ -296,7 +296,7 @@ both inside `cargo test` in `core/`:
 
 ### WSL end-to-end (`tests/wsl_job.rs`)
 
-Three `#[ignore]`d tests drive the REAL `wsl=true` job — `wsl.exe` → the
+Three `#[ignore]`d tests drive the REAL `run_in_wsl=true` job — `wsl.exe` → the
 generated bootstrap → `pig-wsl-runner` → mxc/Bubblewrap — and skip with a
 notice when the host has no distro:
 

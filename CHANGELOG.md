@@ -93,7 +93,7 @@
 
 ## [0.3.8] - 2026-12-16
 
-- **`wsl` parameter on `bash` (Windows)**: `wsl=true` runs the command **inside a WSL distro
+- **`run_in_wsl` parameter on `bash` (Windows)**: `run_in_wsl=true` runs the command **inside a WSL distro
   under the same permission mode**, with exactly one confinement — on the Linux side. The host
   spawns `wsl.exe … sh <bootstrap>` bare (no Windows-side container; refused fail-closed on a
   non-Windows host, before `resolve_call`, so a refused call consumes nothing), and the bootstrap

@@ -50,7 +50,7 @@ pub fn bash_definition() -> ToolDefinition {
             "Run a bash command. Long-running commands auto-background after the timeout. \
              Set run_in_background=true to start in the background immediately (foreground timeouts \
              above 5 minutes are refused). \
-             Set wsl=true to run the command inside Windows Subsystem for Linux under the same \
+             Set run_in_wsl=true to run the command inside Windows Subsystem for Linux under the same \
              sandbox policy (Windows hosts only). \
              Use Ctrl+Shift+B or /bg to manually background a running command.\n\n{SANDBOX_NOTE}"
         ),
@@ -60,7 +60,7 @@ pub fn bash_definition() -> ToolDefinition {
                 "command": {"type": "string", "description": "Shell command to run"},
                 "timeout": {"type": "number", "description": format!("Timeout in seconds (default: 45). Foreground calls (no run_in_background) are refused above {MAX_FOREGROUND_TIMEOUT_SECS} s (5 minutes) — use run_in_background=true for longer runs. A foreground command past the timeout auto-backgrounds instead of dying.")},
                 "run_in_background": {"type": "boolean", "description": format!("Set to true to run this command in the background immediately. Output is saved to {}/<taskId>.log.", log_dir.display())},
-                "wsl": {"type": "boolean", "description": "Windows only: run this command inside WSL (Windows Subsystem for Linux) under the SAME sandbox policy — mxc applies it inside the distro, so there is still exactly one confinement. First use installs the toolchain (and, for danger-full-access, a passwordless sudo so `sudo apt-get install` works in the job) and compiles the plugin's WSL runner from source INSIDE the job (that setup counts as part of the job time and dies with the job). Refused on non-Windows hosts."},
+                "run_in_wsl": {"type": "boolean", "description": "Windows only: run this command inside WSL (Windows Subsystem for Linux) under the SAME sandbox policy — mxc applies it inside the distro, so there is still exactly one confinement. First use installs the toolchain (and, for danger-full-access, a passwordless sudo so `sudo apt-get install` works in the job) and compiles the plugin's WSL runner from source INSIDE the job (that setup counts as part of the job time and dies with the job). Refused on non-Windows hosts."},
                 "description": {"type": "string", "description": "Short description of what this command does"},
                 "sandbox_permissions": {
                     "anyOf": [{"const": "workspace-write"}, {"const": "danger-full-access"}, {"type": "null"}],
@@ -108,7 +108,7 @@ fn bash_execute(ctx: &Context, params: Value) -> ToolResult {
     let cfg = config_for(ctx);
 
     let run_bg = params.get("run_in_background").and_then(Value::as_bool).unwrap_or(false);
-    let wsl = params.get("wsl").and_then(Value::as_bool).unwrap_or(false);
+    let wsl = params.get("run_in_wsl").and_then(Value::as_bool).unwrap_or(false);
     let desc = params.get("description").and_then(Value::as_str).unwrap_or("").to_string();
     let timeout_ms = params
         .get("timeout")
@@ -227,7 +227,7 @@ fn bash_execute(ctx: &Context, params: Value) -> ToolResult {
 /// start failure usually means WSL itself is missing.
 fn start_hint(wsl: bool) -> &'static str {
     if wsl {
-        " (wsl=true: the spawn is `wsl.exe` — is WSL installed with a registered distro? \
+        " (run_in_wsl=true: the spawn is `wsl.exe` — is WSL installed with a registered distro? \
          check `wsl -l -v`)"
     } else {
         ""
