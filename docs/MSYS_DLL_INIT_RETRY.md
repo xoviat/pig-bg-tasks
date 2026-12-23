@@ -4,8 +4,9 @@
 > `core/src/runner/proc.rs` (`Handle::start_confined` + the marker-aware
 > stderr pump), the handshake instrumentation and its narrow eligibility
 > (Windows host, confined, Git for Windows' `bash.exe`) in
-> `src/ext/bash.rs::build_spec`, and the tests are listed in `TESTING.md`
-> §6 ("Startup handshake + retry"). Two deviations from the text below,
+> `src/ext/bash.rs::build_spec`, and the tests live in `core/src/runner/proc.rs`
+> (`git_bash_handshake_*`) and `src/ext/bash.rs`
+> (`confined_git_bash_job_gets_the_probe_and_the_instrumented_request`). Two deviations from the text below,
 > both conservative: the drain before classification is BOUNDED (2 s) and an
 > attempt whose pipes are still open at that point is treated as *readiness
 > unknown* and returned without a retry — unknown readiness is never retried

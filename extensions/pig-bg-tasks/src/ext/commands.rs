@@ -1,5 +1,5 @@
-//! Port of `internal/tools/commands.go` — the user-facing command surface
-//! (CONVERGENCE.md): `/sandbox` show/switch, `/bg`, `/bg-tasks`.
+//! Port of `internal/tools/commands.go` — the user-facing command surface:
+//! `/sandbox` show/switch, `/bg`, `/bg-tasks`.
 //!
 //! Documented divergence (post-E13): the Go `/sandbox` set-message said
 //! "converging on the background thread; the next bash call waits for it" —

@@ -294,7 +294,7 @@ pub fn build() -> Extension {
         // `_, running, _ := reg.Snapshot()` — the *second* slot, which is
         // `terminalInMap` — so the Go shutdown loop killed nothing while its
         // comment promises "Kill ALL running tasks". We take the FIRST slot
-        // (running) as the comment and CONVERGENCE.md's contract require.
+        // (running) as the comment and the shutdown contract require.
         let (running, _terminal, _recent) = reg.snapshot();
         for j in running {
             crate::bg::lifecycle::terminate_job_silently(reg, &j, "session_shutdown");

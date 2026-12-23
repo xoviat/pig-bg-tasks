@@ -10,7 +10,7 @@
 //!   implementing [`crate::bg::Handle`];
 //! - [`creds`]: `GH_TOKEN` pass-through for workspace-write spawns (the
 //!   gh-CLI fix — wincred is blocked in-container);
-//! - [`converge`]: the epoch engine (CONVERGENCE.md) — one background
+//! - [`converge`]: the epoch engine — one background
 //!   thread, bind/wait, causal fail-closed, collapse on rapid flips.
 
 pub mod converge;

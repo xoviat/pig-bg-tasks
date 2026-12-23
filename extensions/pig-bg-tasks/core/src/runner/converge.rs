@@ -3,7 +3,8 @@
 //! worker/futures/condvar machinery is deleted and convergence is
 //! **synchronous** (bind → validate → record, inside the call's duration).
 //!
-//! Every observable invariant of CONVERGENCE.md is preserved — and the
+//! Every observable invariant of the per-call convergence contract is
+//! preserved — and the
 //! tricky ones become *stronger*:
 //! - bash binds to the newest state at spawn time: `bind` reads the current
 //!   process-wide state, synchronously;
@@ -372,7 +373,7 @@ mod tests {
     #[test]
     fn no_stale_window_after_mode_change() {
         // After set_mode returns, the very next bind observes the new mode —
-        // the guarantee CONVERGENCE.md states, now trivially true.
+        // the guarantee convergence states, now trivially true.
         let e = engine();
         let dir = real_dir();
         e.start(state(Mode::WorkspaceWrite, &dir));

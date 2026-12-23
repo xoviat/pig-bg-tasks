@@ -28,15 +28,15 @@ non-malicious model — not adversarial isolation.
 `Containment::Process` request resolves per host to ProcessContainer (Windows), Bubblewrap (Linux)
 or Seatbelt (macOS) — and the bare path is platform-native (job-object tree kill on Windows,
 process-group kill on Unix; Git Bash on Windows, `bash` on PATH elsewhere). **Windows is the
-runtime-tested platform** (gates E1–E10 + R11 in `RUST-DECISION.md`, smoke matrix 14/14,
-acceptance runs in `TESTING.md`); **Linux is now runtime-tested too**, through the `wsl` jobs: the
+runtime-tested platform** (gates E1–E10 + R11, smoke matrix 14/14); **Linux is now
+runtime-tested too**, through the `wsl` jobs: the
 first job compiles the engine inside a real distro and `tests/wsl_job.rs` asserts the Bubblewrap
 confinement, the tree kill and the release-cache contract (the smoke matrix still self-skips where
 the host lacks a shell or the mxc backend). The old Windows→Linux cross check
 (`cargo check --target x86_64-unknown-linux-gnu --all-targets`) is no longer the gate: it dies in
 `openssl-sys`, since cross-compiling mxc's native-tls needs a target-matching OpenSSL no Windows
-host has — a native `cargo check --all-targets` inside WSL is strictly stronger and is the check
-`TESTING.md` records. **macOS remains verified by inspection.**
+host has — a native `cargo check --all-targets` inside WSL is strictly stronger. **macOS remains
+verified by inspection.**
 
 ## Install / develop
 
@@ -51,12 +51,12 @@ PIG_HOME=<scratch-home> pig -ne -e "$(pwd)/extensions/pig-bg-tasks" -p   # piped
 
 # plain cargo — run inside the crate:
 cd extensions/pig-bg-tasks
-cargo test                            # 22 tests: 7 unit + 14 smoke + 1 Go-client — the engine's ~158 unit tests live in core/
-cargo clippy --all-targets -- -D warnings   # clippy gate: warnings are errors (both crates — see TESTING.md §6)
+cargo test                            # 25 tests: 10 unit + 14 smoke + 1 Go-client (3 wsl tests self-ignore) — the engine's 160 unit tests live in core/
+cargo clippy --all-targets -- -D warnings   # clippy gate: warnings are errors (both crates)
 cargo check --target x86_64-unknown-linux-gnu --all-targets   # Unix compile gate (rustup target add first)
 ```
 
-Rules that are easy to get wrong (full recipe: **`TESTING.md`**):
+Rules that are easy to get wrong:
 
 - **The extension root is `extensions/pig-bg-tasks/`, and its directory name is the extension
   identity** — a `-e <dir>` selection registers under the directory's name, and the factory
@@ -217,7 +217,7 @@ missing `wsl.exe` fails the start with a hint instead of running anything.
 Each bash call binds the newest mode **epoch** inside its own duration (resolve → validate →
 record); policy is rebuilt per spawn (~37 ms baseline) and cleared on exit — no background thread,
 no persistent container. Failures are causal and fail-closed (`SANDBOX_UNAVAILABLE …` with the real
-cause): never bare, never half-applied. Full invariant list: **`CONVERGENCE.md`**.
+cause): never bare, never half-applied. Full invariant list: `core/src/runner/converge.rs`.
 
 ### Escalation (denial-first, bash only)
 
