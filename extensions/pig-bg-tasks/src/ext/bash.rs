@@ -266,7 +266,8 @@ const STARTUP_MAX_ATTEMPTS: u32 = 3;
 /// happened). Every failure REFUSES the command (fail-closed, never bare).
 ///
 /// `job_id` seeds the startup handshake token for the eligible (Windows Git
-/// Bash, confined) case; it is unused otherwise.
+/// Bash, confined) case and names the payload script when an over-long
+/// command moves into a file; it is unused otherwise.
 fn build_spec(
     mode: &Mode,
     cwd: &str,
@@ -300,9 +301,15 @@ fn build_spec(
         log_path: log_path.to_string(),
         request: None,
         startup: None,
+        cleanup: Vec::new(),
     };
     if !crate::policy::is_confined(*mode) {
-        return Ok(spec); // danger-full-access: bare (explicit escape hatch)
+        // danger-full-access: bare (explicit escape hatch) — but a bare
+        // Windows spawn still builds its own CreateProcess line from argv,
+        // so the command-line ceiling applies to it exactly as it does to a
+        // confined one.
+        move_payload_into_script(&mut spec, job_id)?;
+        return Ok(spec);
     }
     if select(0).kind == crate::runner::Kind::Unavailable {
         return Err(ErrUnavailable { detail: String::new() }.to_string());
@@ -333,9 +340,110 @@ fn build_spec(
         spec.env_extra.push(("ENV".to_string(), String::new()));
     }
 
+    // The payload is final now (handshake prefix included): past the
+    // Windows command-line ceiling it moves into a script file, and the
+    // request below is built from the rewritten `[shell, <file>]` argv.
+    move_payload_into_script(&mut spec, job_id)?;
+
     let roots = crate::policy::writable_roots(*mode, &converged.workspace, &converged.extras);
     spec.request = Some(request::build_request(&spec.argv, cwd, &spec.env_extra, &roots));
     Ok(spec)
+}
+
+/// Where an over-long payload lives for the duration of its job: the
+/// extension's own log dir, in a `scripts` subdirectory — a sibling of the
+/// job logs, inside the sandbox grant, so a confined child can read it.
+fn script_dir() -> std::path::PathBuf {
+    crate::bg::registry::log_dir().join("scripts")
+}
+
+/// Job id → file-name stem: alphanumerics plus `-`, `_`, `.`, everything
+/// else an `_`, and a stem that is all dots (or empty) collapses to
+/// `payload` — a job id must never steer the script out of [`script_dir`].
+fn script_stem(job_id: &str) -> String {
+    let mut out = String::with_capacity(job_id.len());
+    for c in job_id.chars() {
+        out.push(if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+            c
+        } else {
+            '_'
+        });
+    }
+    if out.trim_matches('.').is_empty() {
+        "payload".to_string()
+    } else {
+        out
+    }
+}
+
+/// Windows only: when the joined command line would brush against
+/// `CreateProcessW`'s 32,767-unit ceiling ([`request::windows_cmdline_over_limit`]),
+/// move the payload into a script file and run `bash <file>` instead of
+/// `bash -c <payload>` — only the payload is over-long, so the file route
+/// costs one short argument. Applied to BOTH spawn shapes (the bare backend
+/// builds its own CreateProcess line from argv), and AFTER the startup
+/// handshake has instrumented the payload, so the file carries exactly the
+/// bytes `-c` would have carried: the marker prefix, the `|| exit 96` guard
+/// and the payload's line numbering are unchanged.
+///
+/// Written fail-closed (a write error REFUSES the command, nothing spawns)
+/// and registered on `spec.cleanup`: `proc::Handle::start` removes it when
+/// the spawn fails, and an exit-waiting thread removes it when the job ends
+/// (it must outlive every startup-retry attempt of that job). Divergence
+/// from `-c`: `$0` is the script path, not `bash`.
+fn move_payload_into_script(spec: &mut Spec, job_id: &str) -> Result<(), String> {
+    if !cfg!(windows) {
+        return Ok(()); // the ceiling is a Windows CreateProcess rule
+    }
+    if spec.argv.len() != 3 || spec.argv[1] != "-c" {
+        return Ok(()); // not a `-c` payload — nothing to move (defensive)
+    }
+    if !request::windows_cmdline_over_limit(&spec.argv) {
+        return Ok(()); // the line fits: keep `bash -c <payload>` untouched
+    }
+    let dir = script_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("long command: cannot create {}: {e}", dir.display()))?;
+    sweep_stale_scripts(&dir);
+    let path = dir.join(format!("{}.sh", script_stem(job_id)));
+    std::fs::write(&path, spec.argv[2].as_bytes())
+        .map_err(|e| format!("long command: cannot write {}: {e}", path.display()))?;
+    let shell = spec.argv[0].clone();
+    // Forward slashes: Git Bash's POSIX layer and a native Windows parser
+    // both open `C:/…`, so no MSYS argv path conversion is depended on.
+    let shown = path.to_string_lossy().replace('\\', "/");
+    spec.argv = vec![shell, shown];
+    spec.cleanup.push(path);
+    crate::bg::dbg::trace(json!({
+        "phase": "payload_to_script", "script": spec.argv[1],
+        "line_units": request::command_line(&spec.argv).encode_utf16().count()
+    }));
+    Ok(())
+}
+
+/// Best-effort removal of payload scripts whose job never got to consume
+/// them (the extension died before its exit hook could run). Same window as
+/// stale logs.
+fn sweep_stale_scripts(dir: &std::path::Path) {
+    use crate::bg::STALE_LOG_MAX_AGE_SECS;
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("sh") {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .map(|d| d.as_secs() >= STALE_LOG_MAX_AGE_SECS)
+            .unwrap_or(false);
+        if old {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 /// Is this the shell the MSYS `0xC0000142` startup retry exists for? A
@@ -802,6 +910,7 @@ mod tests {
             "builtin handshake prefix: {payload}"
         );
         assert!(payload.ends_with("; echo hi"), "payload preserved: {payload}");
+        assert!(spec.cleanup.is_empty(), "a payload that fits owns no file");
 
         // the probe's marker is exactly the bytes the payload will emit
         let tok = payload
@@ -850,9 +959,158 @@ mod tests {
         assert!(bare.startup.is_none(), "bare never probes");
         assert_eq!(bare.argv[2], "echo hi", "payload untouched");
         assert!(bare.request.is_none(), "bare takes no request");
+        assert!(bare.cleanup.is_empty(), "a payload that fits owns no file");
         assert!(
             !bare.env_extra.iter().any(|(k, _)| k == "BASH_ENV"),
             "no hook suppression without a probe"
         );
+    }
+
+    /// A job id can never steer its payload script out of [`script_dir`]:
+    /// separators become `_`, and an all-dots (or empty) stem collapses.
+    #[test]
+    fn script_names_never_escape_the_scripts_dir() {
+        assert_eq!(script_stem("bg-42"), "bg-42");
+        assert_eq!(script_stem("../long job/bare"), ".._long_job_bare");
+        assert_eq!(script_stem("a\\b/c"), "a_b_c");
+        assert_eq!(script_stem(".."), "payload");
+        assert_eq!(script_stem("..."), "payload");
+        assert_eq!(script_stem(""), "payload");
+        assert!(!script_stem("../../etc/passwd").contains('/'), "no separators survive");
+        assert!(!script_stem("..").contains(".."), "no dot-dot survives");
+    }
+
+    /// Past the Windows command-line ceiling the payload moves into a
+    /// script file and the spawn becomes `bash <file>` — for BOTH spawn
+    /// shapes. The file carries exactly the bytes `-c` would have run (the
+    /// startup-handshake prefix included), the request is rebuilt from the
+    /// rewritten argv, and the file is registered for cleanup.
+    #[cfg(windows)]
+    #[test]
+    fn over_long_payload_moves_into_a_script_file() {
+        let state = |mode: Mode| ConvergeState {
+            mode,
+            workspace: crate::policy::canonical(r"C:\ws"),
+            temp: std::env::temp_dir().to_string_lossy().into_owned(),
+            extras: vec![],
+        };
+        // 45,000 chars — comfortably over the trigger
+        let huge = "echo long-line ".repeat(3_000);
+        assert!(
+            huge.encode_utf16().count() > request::WINDOWS_CMDLINE_TRIGGER,
+            "the test payload must overflow the ceiling"
+        );
+
+        // bare (danger-full-access): the payload leaves the command line,
+        // the shell stays, and nothing else about the spec changes
+        let bare = build_spec(
+            &Mode::DangerFullAccess,
+            r"C:\ws",
+            &huge,
+            "long-bare.log",
+            &state(Mode::DangerFullAccess),
+            "../long job/bare",
+        )
+        .expect("spec builds");
+        assert_eq!(bare.argv.len(), 2, "the payload left the command line: {:?}", bare.argv);
+        assert!(bare.request.is_none(), "a bare job still takes no request");
+        assert_eq!(bare.cleanup.len(), 1, "exactly one owned file");
+        let path = bare.cleanup[0].clone();
+        assert_eq!(
+            bare.argv[1],
+            path.to_string_lossy().replace('\\', "/"),
+            "argv points at the script, in the form bash opens"
+        );
+        assert!(path.starts_with(script_dir()), "inside the scripts dir: {}", path.display());
+        assert_eq!(
+            path.file_name().unwrap().to_string_lossy(),
+            ".._long_job_bare.sh",
+            "the job id only ever becomes a file name"
+        );
+        let body = std::fs::read_to_string(&path).expect("payload script readable");
+        assert_eq!(body, huge, "the file carries exactly what -c would have run");
+        let _ = std::fs::remove_file(&path);
+
+        // confined: the request is rebuilt from the rewritten argv, so the
+        // line that reaches CreateProcessW is short again
+        let conf = build_spec(
+            &Mode::WorkspaceWrite,
+            r"C:\ws",
+            &huge,
+            "long-conf.log",
+            &state(Mode::WorkspaceWrite),
+            "bg-long-conf",
+        )
+        .expect("spec builds");
+        assert_eq!(conf.argv.len(), 2, "the payload left the command line: {:?}", conf.argv);
+        assert!(conf.startup.is_none() || startup_probe_eligible(&conf.argv[0]), "probe shape intact");
+        let req = conf.request.as_ref().expect("confined request");
+        assert!(req.command.contains(".sh"), "the request runs the script: {}", req.command);
+        assert!(
+            request::command_line(&conf.argv).encode_utf16().count()
+                < request::WINDOWS_CMDLINE_TRIGGER,
+            "the joined line is short again: {}",
+            conf.argv[1]
+        );
+        let cpath = conf.cleanup[0].clone();
+        assert_eq!(conf.argv[1], cpath.to_string_lossy().replace('\\', "/"));
+        let body = std::fs::read_to_string(&cpath).expect("payload script readable");
+        if startup_probe_eligible(&conf.argv[0]) {
+            assert!(conf.startup.is_some(), "the probe travels with the job");
+            assert!(
+                body.starts_with("printf '\\036PIG_BASH_READY:"),
+                "the file carries the instrumented payload: {:?}",
+                &body[..body.len().min(64)]
+            );
+        } else {
+            assert_eq!(body, huge, "plain payload otherwise");
+        }
+        let _ = std::fs::remove_file(&cpath);
+    }
+
+    /// End to end: an over-long payload really RUNS from its script file —
+    /// the shell opens the forward-slash path, executes the bytes `-c`
+    /// would have executed, and the file is gone once the job exits.
+    #[cfg(windows)]
+    #[test]
+    fn over_long_payload_runs_from_its_script_file() {
+        use crate::bg::Handle as _;
+        // ~36 KiB of comments (no output) + the one line that proves it ran:
+        // comfortably over the trigger, and nothing else about it changes
+        let command = format!("{}echo SCRIPT_FILE_OK", "# pad\n".repeat(6_000));
+        let cwd = std::env::current_dir().expect("cwd").to_string_lossy().into_owned();
+        let log = std::env::temp_dir().join("pi-bash-longcmd.log");
+        let state = ConvergeState {
+            mode: Mode::DangerFullAccess,
+            workspace: crate::policy::canonical(&cwd),
+            temp: std::env::temp_dir().to_string_lossy().into_owned(),
+            extras: vec![],
+        };
+        let spec = build_spec(
+            &Mode::DangerFullAccess,
+            &cwd,
+            &command,
+            &log.to_string_lossy(),
+            &state,
+            "long-run",
+        )
+        .expect("spec builds");
+        assert_eq!(spec.argv.len(), 2, "the payload left the command line: {:?}", spec.argv);
+        let script = spec.cleanup[0].clone();
+        assert!(script.is_file(), "the payload script exists before the spawn");
+
+        let h = proc::Handle::start(spec).expect("spawn");
+        let exit = h.wait();
+        assert_eq!(exit.code, 0, "the script payload must run: {exit:?}");
+        let body = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(body.contains("SCRIPT_FILE_OK"), "payload output: {body:?}");
+
+        // and the file dies with the job (its own exit cell, best-effort)
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while script.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!script.exists(), "the payload script is gone with the job");
+        let _ = std::fs::remove_file(&log);
     }
 }

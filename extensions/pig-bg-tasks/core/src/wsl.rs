@@ -301,6 +301,10 @@ pub fn build_spec(
         // Git Bash concern (docs/MSYS_DLL_INIT_RETRY.md); a `wsl` job's
         // spawn is `wsl.exe`, and the in-distro runner is a Linux spawn.
         startup: None,
+        // No host-side payload file either: the command already rides the
+        // JSON payload (never the wsl.exe command line), and the runner
+        // unlinks it right after reading it.
+        cleanup: Vec::new(),
     })
 }
 

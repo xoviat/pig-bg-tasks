@@ -40,6 +40,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -132,6 +133,15 @@ pub struct Spec {
     /// host job; `None` for every other spawn (bare, WSL, non-Git-Bash
     /// shells, tests) — which then take exactly one attempt and never wait.
     pub startup: Option<StartupProbe>,
+    /// Files this job OWNS and must delete once it exits: the Windows
+    /// long-command payload script written by
+    /// `src/ext/bash.rs::move_payload_into_script` (the spawn runs
+    /// `bash <file>` instead of `bash -c <payload>` past the platform's
+    /// command-line ceiling). Empty for every other job. `Handle::start`
+    /// removes them when the spawn fails, and on success a thread waits for
+    /// the terminal exit before unlinking — the file must outlive every
+    /// attempt of the job (a startup-retry re-reads it) and die with it.
+    pub cleanup: Vec<PathBuf>,
 }
 
 /// Kernel handle wrapper (Windows). Safety: `HANDLE`s are process-wide
@@ -238,13 +248,30 @@ fn kill_tree(inner: &Inner, pid: u32) {
 impl Handle {
     /// Spawn the command (the one spawn entry point).
     pub fn start(mut spec: Spec) -> Result<Handle, String> {
+        let cleanup = std::mem::take(&mut spec.cleanup);
         if spec.argv.is_empty() {
+            remove_cleanup(&cleanup);
             return Err("proc: empty argv".to_string());
         }
-        ensure_dir(&spec.log_path)?;
-        match spec.request.take() {
+        if let Err(e) = ensure_dir(&spec.log_path) {
+            remove_cleanup(&cleanup);
+            return Err(e);
+        }
+        let started = match spec.request.take() {
             Some(request) => Self::start_confined(spec, request),
             None => Self::start_bare(spec),
+        };
+        match started {
+            Ok(h) => {
+                spawn_cleanup(h.exit.clone(), cleanup);
+                Ok(h)
+            }
+            Err(e) => {
+                // A spawn that never started will never publish an exit —
+                // the owned files are removed here instead.
+                remove_cleanup(&cleanup);
+                Err(e)
+            }
         }
     }
 
@@ -416,6 +443,28 @@ impl Handle {
             }
         }
     }
+}
+
+/// Delete a job's owned files — best effort, never fails a spawn (a file
+/// that survives is swept by age on the next write).
+fn remove_cleanup(files: &[PathBuf]) {
+    for f in files {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+/// Unlink a job's owned files once its terminal exit is published. The
+/// thread lives exactly as long as the job: it wakes on the same
+/// [`ExitState`] every waiter uses, so a finish, a kill and a session
+/// teardown all reach it.
+fn spawn_cleanup(exit: Arc<ExitState>, files: Vec<PathBuf>) {
+    if files.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let _ = exit.wait();
+        remove_cleanup(&files);
+    });
 }
 
 /// One spawned confined attempt, before it is accepted as the job's
@@ -949,6 +998,7 @@ mod tests {
             log_path: log.to_string_lossy().into_owned(),
             request: None,
             startup: None,
+            cleanup: vec![],
         }
     }
 
@@ -982,6 +1032,45 @@ mod tests {
         let e = h.wait();
         assert_eq!(e.code, 7, "{e:?}");
         let _ = std::fs::remove_file(&log);
+    }
+
+    /// A job's owned files (the Windows long-command payload script) die
+    /// WITH the job: unlinked once its terminal exit is published, and
+    /// immediately when the spawn never started at all.
+    #[cfg(windows)]
+    #[test]
+    fn cleanup_files_go_with_the_job() {
+        let dir = std::env::temp_dir().join("pi-proc-cleanup");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let log = dir.join("job.log");
+
+        // A started job: the file must outlive the spawn (bash reads it)
+        // and go once the exit cell is published.
+        let payload = dir.join("payload.sh");
+        std::fs::write(&payload, b"echo hi").expect("write payload");
+        let mut spec = bare_spec(&["cmd.exe", "/c", "exit 0"], &log);
+        spec.cleanup.push(payload.clone());
+        let h = Handle::start(spec).expect("spawn");
+        let e = h.wait();
+        assert_eq!(e.code, 0, "{e:?}");
+        // the unlink runs on its own thread off the same exit cell
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while payload.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!payload.exists(), "the payload script must be gone with the job");
+
+        // A spawn that never started will never publish an exit: its files
+        // are removed on the error path instead (empty argv here).
+        let orphan = dir.join("orphan.sh");
+        std::fs::write(&orphan, b"echo never").expect("write orphan");
+        let mut bad = bare_spec(&[], &log);
+        bad.cleanup.push(orphan.clone());
+        assert!(Handle::start(bad).is_err(), "empty argv must be rejected");
+        assert!(!orphan.exists(), "a failed start cleans up too");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(windows)]
@@ -1146,6 +1235,7 @@ mod tests {
             log_path: log.to_string_lossy().into_owned(),
             request: Some(ContainerRequest::new("bash -c \"echo hi\"".to_string())),
             startup: Some(StartupProbe::new(marker, 3)),
+            cleanup: vec![],
         }
     }
 
@@ -1456,6 +1546,7 @@ mod tests {
             log_path: log.to_string_lossy().into_owned(),
             request: Some(req),
             startup: Some(probe.clone()),
+            cleanup: vec![],
         };
         let started = Instant::now();
         let h = match Handle::start(spec) {
@@ -1510,6 +1601,7 @@ mod tests {
                 log_path: log.to_string_lossy().into_owned(),
                 request: Some(req),
                 startup: Some(probe.clone()),
+                cleanup: vec![],
             };
             let h = match Handle::start(spec) {
                 Ok(h) => h,
@@ -1571,6 +1663,7 @@ mod tests {
             log_path: log.to_string_lossy().into_owned(),
             request: Some(req),
             startup: Some(probe.clone()),
+            cleanup: vec![],
         };
         let started = Instant::now();
         let h = match Handle::start(spec) {

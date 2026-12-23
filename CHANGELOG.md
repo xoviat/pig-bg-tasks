@@ -1,5 +1,46 @@
 # Changelog
 
+## [Unreleased]
+
+- **A bash command that no longer fits the Windows command-line limit runs from a script file
+  instead of dying at the platform ceiling** (`core/src/runner/request.rs`, `core/src/runner/proc.rs`,
+  `src/ext/bash.rs`).
+  1. **The ceiling is on the JOINED line, on both spawn shapes**: `CreateProcessW` caps one command
+     line at 32,767 UTF-16 units (NUL included) — the confined backend widens our quoted line into
+     `CreateProcessW` verbatim (mxc `base_container_runner`: `to_wide(&request.script_code)`) and the
+     bare backend builds its own line from argv. Past it the spawn can never start, and the failure
+     arrives before bash runs anything. `request::windows_cmdline_over_limit` measures the joined,
+     post-quoting line in UTF-16 units (the unit the platform counts) against
+     `WINDOWS_CMDLINE_TRIGGER` = `WINDOWS_CMDLINE_LIMIT (32,766)` − `WINDOWS_CMDLINE_HEADROOM
+     (1,024)`, leaving headroom so a line that only just fits never reaches the ceiling.
+  2. **Over the trigger the payload moves into a script file** (`build_spec` →
+     `move_payload_into_script`): the payload is written to
+     `%TEMP%\pi-bg-tasks\scripts\<jobId>.sh` and the spawn becomes `bash <file>` instead of
+     `bash -c <payload>` — one short argument, everything else (shell, env, request, cwd,
+     handshake) unchanged. It applies to **both** bare and confined jobs and runs **after** the MSYS
+     startup handshake has instrumented the payload, so the file carries exactly the bytes `-c`
+     would have carried: marker prefix, `|| exit 96` guard and payload line numbering intact. The
+     job id only ever becomes a file name (separators → `_`, all-dots/empty → `payload`), the path
+     crosses to the child in forward-slash form (Git Bash's POSIX layer and a native Windows parser
+     both open `C:/…`), and a write failure REFUSES the command (fail-closed, nothing spawns).
+     Under the trigger nothing changes: `bash -c <payload>` stays byte for byte as before.
+  3. **The file dies with the job**: `Spec` gained a `cleanup` list — `Handle::start` unlinks the
+     files when the spawn fails, and a thread parked on the job's own exit cell unlinks them when
+     the terminal exit is published (finish, kill, session teardown), i.e. after every
+     startup-retry attempt of that job has read it. A file whose extension died before its hook
+     could run is swept with the logs (24 h window).
+     Divergence from `-c`: `$0` is the script path, not `bash`.
+  4. **Tests** (+5): the trigger against an ordinary command, the exact threshold and one unit over
+     (counted in UTF-16 units — an astral-character line a char-count check would miss); script
+     names that can never escape the scripts dir; a 45 KiB payload
+     rerouted for BOTH spawn shapes with the file content, the rebuilt request and the
+     probe-carrying file asserted; an END-TO-END run of a 36 KiB payload from its script file
+     (exit 0, payload output in the log, the file gone with the job); and the cleanup lifecycle
+     (unlink at exit, unlink on a failed start). Final run: `core` 160/160, extension lib 10/10,
+     `go_watch` 1/1, `smoke` 14/14, `wsl_job` 3 ignored by design. (An intermediate run showed 16
+     `link::*`/`bg::dbg`/`tasklist` failures — reproduced identically on a stashed clean tree, so
+     pre-existing and run-order dependent, not this change.)
+
 ## [0.3.10] - 2026-12-19
 
 - **Windows Git Bash: a transient MSYS `STATUS_DLL_INIT_FAILED (0xC0000142)` startup failure no

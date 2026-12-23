@@ -191,6 +191,9 @@ fn run(job: &Job) -> i32 {
         // The in-WSL runner never takes the host's MSYS handshake: its
         // confined spawn is a Linux one and its bare spawn has no request.
         startup: None,
+        // No payload script on this side either: the command came in the
+        // JSON payload file, which the runner already unlinked.
+        cleanup: Vec::new(),
     };
     let handle = match proc::Handle::start(spec) {
         Ok(h) => h,

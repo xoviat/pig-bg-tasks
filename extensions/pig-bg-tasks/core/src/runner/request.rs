@@ -251,6 +251,33 @@ pub fn command_line(argv: &[String]) -> String {
     command_line_for(Target::Host, argv)
 }
 
+/// Windows `CreateProcessW`'s hard ceiling on ONE command line: 32,767
+/// UTF-16 code units **including** the terminating NUL, so the widest line
+/// that can ever spawn is 32,766 units. It reaches every Windows spawn:
+/// the confined backend widens our joined line into `CreateProcessW`
+/// verbatim (mxc `base_container_runner`: `to_wide(&request.script_code)`)
+/// and the bare backend builds its own line from argv — past the ceiling
+/// neither ever gets as far as running anything.
+pub const WINDOWS_CMDLINE_LIMIT: usize = 32_766;
+
+/// Headroom kept below [`WINDOWS_CMDLINE_LIMIT`]: a payload whose joined
+/// line crosses [`WINDOWS_CMDLINE_TRIGGER`] moves into a script file (the
+/// spawn becomes `bash <file>` instead of `bash -c <payload>`), so a line
+/// that only just fits — plus any quoting or backend wrapping around it —
+/// never reaches the ceiling itself.
+pub const WINDOWS_CMDLINE_HEADROOM: usize = 1_024;
+
+/// The joined-line length at which an over-long payload is rerouted into a
+/// script file — [`WINDOWS_CMDLINE_LIMIT`] minus [`WINDOWS_CMDLINE_HEADROOM`].
+pub const WINDOWS_CMDLINE_TRIGGER: usize = WINDOWS_CMDLINE_LIMIT - WINDOWS_CMDLINE_HEADROOM;
+
+/// Does `argv`'s Windows command line cross [`WINDOWS_CMDLINE_TRIGGER`]?
+/// Measured AFTER quoting, in UTF-16 code units (the unit `CreateProcessW`
+/// counts) — the joined line is exactly what the platform sees.
+pub fn windows_cmdline_over_limit(argv: &[String]) -> bool {
+    command_line_windows(argv).encode_utf16().count() > WINDOWS_CMDLINE_TRIGGER
+}
+
 /// Join argv under `target`'s parser: Windows `CommandLineToArgvW` rules
 /// for [`Target::Host`] on Windows, POSIX `/bin/sh -c` rules for a Linux
 /// guest (mxc maps the Bubblewrap backend to PosixShell — see
@@ -439,6 +466,35 @@ mod tests {
         assert_eq!(quote_arg_posix("a;rm -rf b"), "'a;rm -rf b'");
         assert_eq!(quote_arg_posix("`whoami`"), "'`whoami`'");
         assert_eq!(quote_arg_posix("*"), "'*'");
+    }
+
+    /// The reroute trigger: a normal command never trips it, the exact
+    /// threshold stays inline, one unit over it does not.
+    #[test]
+    fn windows_cmdline_trigger_fires_only_over_the_threshold() {
+        let shell = r"C:\Program Files\Git\bin\bash.exe";
+        let short = args(&[shell, "-c", "echo hi"]);
+        assert!(!windows_cmdline_over_limit(&short), "an ordinary payload stays inline");
+        // the rendered prefix — the shell path carries spaces, so it is
+        // QUOTED: measure the real join instead of guessing it
+        let prefix = command_line_windows(&args(&[shell, "-c", ""])).len() - 2; // − the `""` an empty payload renders as
+        assert!(prefix < WINDOWS_CMDLINE_TRIGGER, "the prefix alone must fit");
+        let at = "a".repeat(WINDOWS_CMDLINE_TRIGGER - prefix);
+        assert_eq!(
+            command_line_windows(&args(&[shell, "-c", &at])).encode_utf16().count(),
+            WINDOWS_CMDLINE_TRIGGER,
+            "exactly at the trigger is still inline"
+        );
+        assert!(!windows_cmdline_over_limit(&args(&[shell, "-c", &at])), "at the trigger: no");
+        let over = "a".repeat(WINDOWS_CMDLINE_TRIGGER - prefix + 1);
+        assert!(windows_cmdline_over_limit(&args(&[shell, "-c", &over])), "one unit over: yes");
+        // the platform counts UTF-16 units, not chars: an astral char is one
+        // char but two units, so a char-counting check would miss this line
+        let emoji = "😀";
+        let n = WINDOWS_CMDLINE_TRIGGER - prefix + 1;
+        let s = emoji.repeat(n);
+        assert!(s.chars().count() < WINDOWS_CMDLINE_TRIGGER, "char count stays under");
+        assert!(windows_cmdline_over_limit(&args(&[shell, "-c", &s])), "utf16 units over: yes");
     }
 
     #[test]

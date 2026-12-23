@@ -125,6 +125,7 @@ fn confined_probe(f: &Fixture) -> bool {
         log_path: log.to_string_lossy().into_owned(),
         request: Some(req),
         startup: None,
+        cleanup: vec![],
     };
     match pig_bg_tasks::runner::proc::Handle::start(spec) {
         Ok(h) => {
@@ -199,6 +200,7 @@ fn confined_in(
         log_path: log.to_string_lossy().into_owned(),
         request: Some(req),
         startup: None,
+        cleanup: vec![],
     };
     let h = pig_bg_tasks::runner::proc::Handle::start(spec).expect("confined spawn");
     let exit = h.wait();
@@ -304,6 +306,7 @@ fn s05_danger_bare_writes_outside() {
         log_path: log.to_string_lossy().into_owned(),
         request: None,
         startup: None,
+        cleanup: vec![],
     };
     let h = pig_bg_tasks::runner::proc::Handle::start(spec).expect("bare spawn");
     let exit = h.wait();
@@ -450,6 +453,7 @@ fn s14_confined_kill() {
         log_path: log.to_string_lossy().into_owned(),
         request: Some(req),
         startup: None,
+        cleanup: vec![],
     };
     let h = pig_bg_tasks::runner::proc::Handle::start(spec).expect("confined spawn");
     std::thread::sleep(std::time::Duration::from_millis(800));
@@ -496,6 +500,7 @@ fn s15_epoch_bind_and_status_shape() {
         log_path: f.logs.join("s15.log").to_string_lossy().into_owned(),
         request: Some(req),
         startup: None,
+        cleanup: vec![],
     };
     let h = pig_bg_tasks::runner::proc::Handle::start(spec).expect("spawn under bound state");
     let e = h.wait();

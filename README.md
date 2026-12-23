@@ -105,7 +105,12 @@ Logs: `%TEMP%\pi-bg-tasks\<taskId>.log` (the temp root is inside the workspace-w
 confined child writes its own log). Bare spawns are fd-direct (kernel moves the bytes); confined
 mxc spawns pump piped stdout/stderr into the same log. On a **Windows Git Bash** job that stderr
 pump also carries the pre-start handshake described below, so a transient MSYS `0xC0000142`
-startup failure is retried instead of failing the job. Cap 64 MiB with auto-kill; `session_start`
+startup failure is retried instead of failing the job. **A command that no longer fits the
+Windows command-line ceiling** (32,767 UTF-16 units for `CreateProcess`, measured on the joined,
+quoted line) is written to `%TEMP%\pi-bg-tasks\scripts\<taskId>.sh` and run as `bash <file>`
+instead of `bash -c <payload>` — only the payload is over-long, so the rest of the spawn (shell,
+handshake, request, env) is unchanged. The file is unlinked when its job exits (or when the spawn
+fails), and a leftover is swept with the logs after 24 h. Cap 64 MiB with auto-kill; `session_start`
 sweeps logs older than 24 h; `session_shutdown` silently kills everything (Job objects guarantee no
 orphans, even on hard extension death).
 
