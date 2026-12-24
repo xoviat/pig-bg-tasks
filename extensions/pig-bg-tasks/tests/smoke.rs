@@ -75,13 +75,15 @@ fn fixture() -> Option<Arc<Fixture>> {
             look_path_exec("sleep")
         };
         let f = Arc::new(Fixture { ws, logs, shell, path, busybox, sleeper });
-        // Non-Windows: prove the host can actually confine first (mxc →
-        // Bubblewrap needs `bwrap` on PATH) — otherwise the matrix skips like
-        // any other missing machine capability. Windows keeps its historical
-        // behavior: no probe, a broken mxc is a loud failure there.
-        if !cfg!(windows) && !confined_probe(&f) {
+        // Prove the host can actually confine FIRST — on every platform: mxc
+        // needs `bwrap` on PATH on Linux, and on Windows it needs
+        // ProcessContainer (PSEC must be enabled; GitHub-hosted runners
+        // report "PSEC is not enabled", and a sandboxed desktop reports its
+        // own security-environment error). Without a working confined
+        // runner the matrix skips like any other missing machine capability.
+        if !confined_probe(&f) {
             eprintln!(
-                "smoke: no working confined runner on this host (mxc backend missing?) — section skipped"
+                "smoke: no working confined runner on this host (mxc backend unavailable) — section skipped"
             );
             return None;
         }

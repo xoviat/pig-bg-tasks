@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches: [master, "ci-probe**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        # Git Bash on the Windows runner too, so every step is one shell.
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      # The extension depends on `pig-sdk`, which is not on crates.io: plain
+      # cargo resolves it through the committed `.cargo/config.toml` patch,
+      # which points two directories above this repository at
+      # `.pig/state/pigsdk/sdk-rs-<hash>`. Checkout the PiG tree at the ref
+      # whose `extensions/sdk-rs` is byte-identical to that staged SDK and
+      # drop it where the patch looks.
+      - uses: actions/checkout@v7
+        with:
+          repository: MichaelKinsy/PiG
+          ref: v0.5.3
+          path: pig-sdk-src
+
+      - name: Stage the pig SDK where .cargo/config.toml expects it
+        run: |
+          stage="$(cd ../.. && pwd)/.pig/state/pigsdk/sdk-rs-d8f02d83c091a8c1"
+          mkdir -p "$stage"
+          cp -r pig-sdk-src/extensions/sdk-rs/. "$stage/"
+          test -f "$stage/Cargo.toml"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            extensions/pig-bg-tasks
+            extensions/pig-bg-tasks/core
+
+      - name: rustfmt
+        run: |
+          cargo fmt --all --manifest-path extensions/pig-bg-tasks/core/Cargo.toml -- --check
+          cargo fmt --all --manifest-path extensions/pig-bg-tasks/Cargo.toml -- --check
+
+      - name: build (core)
+        run: cargo build --manifest-path extensions/pig-bg-tasks/core/Cargo.toml --all-targets
+
+      - name: build (extension)
+        run: cargo build --manifest-path extensions/pig-bg-tasks/Cargo.toml --all-targets
+
+      - name: clippy (core)
+        run: cargo clippy --manifest-path extensions/pig-bg-tasks/core/Cargo.toml --all-targets -- -D warnings
+
+      - name: clippy (extension)
+        run: cargo clippy --manifest-path extensions/pig-bg-tasks/Cargo.toml --all-targets -- -D warnings
+
+      # The runner ships Git for Windows 2.56.x — the newest *stable*
+      # release — which is below the extension's minimum, so the Windows spec
+      # tests would skip. Install the release candidate the gate requires so
+      # they really run. pwsh, not bash: the installer replaces the Git Bash
+      # that a `shell: bash` step would be running from.
+      - name: Install Git for Windows 2.98.0-rc1.windows.1
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ver = '2.98.0-rc1.windows.1'
+          $exe = Join-Path $env:RUNNER_TEMP 'git-setup.exe'
+          Invoke-WebRequest -UseBasicParsing `
+            -Uri "https://github.com/git-for-windows/git/releases/download/v$ver/Git-2.98.0-rc1-64-bit.exe" `
+            -OutFile $exe
+          $p = Start-Process -FilePath $exe `
+            -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOCANCEL','/SP-' `
+            -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "installer exited $($p.ExitCode)" }
+          & 'C:\Program Files\Git\bin\bash.exe' --version
+
+      - name: test (core)
+        run: cargo test --manifest-path extensions/pig-bg-tasks/core/Cargo.toml --all-targets
+
+      - name: test (extension)
+        run: cargo test --manifest-path extensions/pig-bg-tasks/Cargo.toml --all-targets

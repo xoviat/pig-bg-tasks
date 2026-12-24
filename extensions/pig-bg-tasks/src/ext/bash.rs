@@ -795,6 +795,12 @@ mod tests {
 
     #[test]
     fn gh_token_injection_is_workspace_write_only() {
+        // Machine-class claim: building a spec needs a shell this host's
+        // extension accepts (on Windows: Git Bash at or above the minimum).
+        if let Err(e) = shell::resolve() {
+            eprintln!("SKIP: no shell/runner on this host: {e}");
+            return;
+        }
         let _t = crate::runner::creds::ENV_TEST_MU
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -1027,6 +1033,11 @@ mod tests {
     /// machinery must stay invisible to them.
     #[test]
     fn ineligible_jobs_keep_the_plain_payload() {
+        // Machine-class claim: a spec needs a shell this host accepts.
+        if let Err(e) = shell::resolve() {
+            eprintln!("SKIP: no shell/runner on this host: {e}");
+            return;
+        }
         let state = |mode: Mode| ConvergeState {
             mode,
             workspace: crate::policy::canonical(r"C:\ws"),
@@ -1061,6 +1072,11 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn over_long_payload_moves_into_a_script_file() {
+        // Machine-class claim: a spec needs a shell this host accepts.
+        if let Err(e) = shell::resolve() {
+            eprintln!("SKIP: no shell/runner on this host: {e}");
+            return;
+        }
         let state = |mode: Mode| ConvergeState {
             mode,
             workspace: crate::policy::canonical(r"C:\ws"),
@@ -1172,6 +1188,11 @@ mod tests {
     #[test]
     fn over_long_payload_runs_from_its_script_file() {
         use crate::bg::Handle as _;
+        // Machine-class claim: a spec needs a shell this host accepts.
+        if let Err(e) = shell::resolve() {
+            eprintln!("SKIP: no shell/runner on this host: {e}");
+            return;
+        }
         // ~180 KiB of comments (no output) + the one line that proves it ran:
         // over both the Windows and Linux triggers; nothing else changes.
         let command = format!("{}echo SCRIPT_FILE_OK", "# pad\n".repeat(20_000));

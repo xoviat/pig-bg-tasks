@@ -300,7 +300,10 @@ mod tests {
     /// stays (same 24 h window as the logs).
     #[test]
     fn stale_scripts_are_swept_by_age() {
-        let dir = script_dir();
+        // A private directory: `write_script` sweeps the REAL script dir on
+        // every write, so a parallel test in this binary could delete the
+        // aged file out from under this assertion.
+        let dir = std::env::temp_dir().join(format!("pi-sweep-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");
         let fresh = dir.join("pi-sweep-fresh.sh");
         let aged = dir.join("pi-sweep-aged.sh");
@@ -318,7 +321,7 @@ mod tests {
         assert!(removed >= 1, "the aged script must be swept: {removed}");
         assert!(!aged.exists(), "gone: {}", aged.display());
         assert!(fresh.exists(), "a fresh script survives the sweep");
-        let _ = std::fs::remove_file(fresh);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The full move on a platform with a ceiling: the payload leaves the

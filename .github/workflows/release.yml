@@ -1,0 +1,44 @@
+name: Release
+
+# npm tokenless publish: OIDC trusted publishing (no NPM_TOKEN secret). The
+# package must list this repository + this workflow file as a trusted
+# publisher on npmjs.com.
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "[0-9]*"
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: The tag must match package.json
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          pkg="$(node -p "require('./package.json').version")"
+          if [ "$tag" != "$pkg" ]; then
+            echo "tag '$GITHUB_REF_NAME' does not match package.json version '$pkg'"
+            exit 1
+          fi
+
+      # Node 24 ships an npm new enough for OIDC trusted publishing
+      # (npm >= 11.5.1, Node >= 22.14).
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
+
+      - name: npm publish (OIDC, provenance automatic)
+        run: npm publish
