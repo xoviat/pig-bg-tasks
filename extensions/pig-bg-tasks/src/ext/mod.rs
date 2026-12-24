@@ -264,15 +264,6 @@ pub fn build() -> Extension {
                 }),
                 approver,
                 on_policy_update,
-                // What an `op:"watch-tasks"` subscriber is told: this
-                // session is busy while ANY task in the registry runs
-                // (background *and* foreground calls register there), and
-                // not busy once none is. The registry fires the flip
-                // (`link::server::broadcast_busy`) on every start/exit.
-                tasks_busy: std::sync::Arc::new(|| {
-                    let (running, _, _) = Registry::shared().snapshot();
-                    !running.is_empty()
-                }),
             });
         }
         // CONVERGENCE: synchronous now — initial epoch = startup policy state
@@ -287,12 +278,10 @@ pub fn build() -> Extension {
         });
         crate::bg::lifecycle::render_status_pill(reg);
         // ── The status event bus (send + receive endpoints) ──────────
-        // The SUPPORTED way for another extension to watch this session's
-        // task busy state: we emit flips, the session-start status and any
-        // requested status on `pig-bg-tasks:status`, and we listen on
-        // `pig-bg-tasks:status.request` for a request to emit one. This is
-        // the replacement for the link's `op:"watch-tasks"` (deprecated,
-        // still served — see `link::server`).
+        // How another extension observes this session's task busy state:
+        // we emit flips, the session-start status and any requested status
+        // on `pig-bg-tasks:status`, and we listen on
+        // `pig-bg-tasks:status.request` for a request to emit one.
         events::install(ctx);
         // Diagnostic marker: the start handler ran to completion. If this
         // extension's runner later dies without a `session_shutdown`, this

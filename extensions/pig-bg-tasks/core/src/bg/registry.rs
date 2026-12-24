@@ -200,13 +200,11 @@ impl Job {
             *d = true;
             self.done_cv.notify_all();
         }
-        // This task just stopped: this session may be idle now. The link's
-        // `watch-tasks` subscribers hear about it (a no-op without a link
-        // or a subscriber), and so does the event-bus listener (a no-op
-        // without one). Called with NO lock held — the busy-state read
-        // locks the registry, and no path may hold a job-state lock while
-        // waiting for the registry's (lock order: registry → job state).
-        crate::link::server::broadcast_busy();
+        // This task just stopped: this session may be idle now. The
+        // event-bus listener hears about it (a no-op without one). Called
+        // with NO lock held — the busy-state read locks the registry, and
+        // no path may hold a job-state lock while waiting for the
+        // registry's (lock order: registry → job state).
         crate::bg::status::notify();
         true
     }
@@ -486,13 +484,11 @@ impl Registry {
         })
     }
 
-    /// A task just started: this session may be busy now — the link's
-    /// `watch-tasks` subscribers hear about it (a no-op without a link
-    /// or a subscriber), and so does the event-bus listener (a no-op
-    /// without one). Called with the registry guard already released: the
-    /// busy-state read takes one (lock order: registry → job state).
+    /// A task just started: this session may be busy now — the event-bus
+    /// listener hears about it (a no-op without one). Called with the
+    /// registry guard already released: the busy-state read takes one
+    /// (lock order: registry → job state).
     fn announce_started(&self) {
-        crate::link::server::broadcast_busy();
         crate::bg::status::notify();
     }
 

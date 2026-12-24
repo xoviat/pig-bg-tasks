@@ -1,6 +1,20 @@
 # Changelog
 
-## [Unreleased]
+## [0.5.0] - 2026-12-24
+
+- **The deprecated `watch-tasks` socket machinery is gone** (`core/src/link/{server,client,mod}.rs`,
+  `core/src/bg/{registry,status}.rs`, `src/ext/{mod,events}.rs`, `tests/go_watch.rs` (deleted)).
+  The link carries exactly two shapes now — `policy`/`policy-update` and `ask`:
+  1. **Removed:** `op:"watch-tasks"` and its ack, the subscriber registry and its 32-watcher cap,
+     `broadcast_busy`/`broadcast_busy_now`, the server's `Action::Watch` + `stream_events` thread,
+     the client's `Watch`/`Event`/`watch_tasks`, `ServerOpts::tasks_busy`, and the unsolicited
+     `task-busy` frames. The registry's start/exit hooks fire the status seam only, so the busy
+     flip has one path instead of two.
+  2. **Unchanged:** the status event bus (`pig-bg-tasks:status` + `pig-bg-tasks:status.request` on
+     `pi.events`) is how another extension observes task busy state; policy mirroring and the
+     approval relay keep the socket. The event bus is not deprecated.
+  3. Every reference outside this changelog is removed too — README, module docs, comments and
+     the Go-client test for the deleted op.
 
 - **Git Bash is now a hard, runtime-enforced Windows requirement** (`core/src/runner/gitbash.rs`
   (new), `core/src/runner/{shell,mod,proc}.rs`, `src/ext/bash.rs`).

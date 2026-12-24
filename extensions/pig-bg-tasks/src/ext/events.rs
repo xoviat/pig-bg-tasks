@@ -1,6 +1,5 @@
-//! The status event bus — the SUPPORTED way for another extension to
-//! observe this session's task busy state, and the replacement for the
-//! link's `op:"watch-tasks"` (deprecated, still served).
+//! The status event bus — how another extension observes this session's
+//! task busy state.
 //!
 //! `pi.events` is shared with every other realm of the session, so any
 //! extension — node, python, rust, host or child — can listen with no

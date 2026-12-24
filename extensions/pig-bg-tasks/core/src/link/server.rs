@@ -12,27 +12,9 @@
 //! session's current policy to every child that has fetched one whenever
 //! its permission level widens or narrows (`op:"policy-update"`), so a
 //! child never keeps a level the parent has already moved off.
-//!
-//! And a third shape — a **subscription**: `op:"watch-tasks"` keeps the
-//! child's connection open after its ack, and that one connection carries
-//! this session's task busy state (`busy` = a task is running, `!busy` =
-//! nothing is). The ack snapshots the state; every later flip arrives as
-//! a `{"event":"task-busy","busy":…}` frame, pushed by [`broadcast_busy`],
-//! which [`crate::bg::registry`] fires when a task starts or stops. Two
-//! states only, announced absolutely — a duplicate frame is harmless.
-//!
-//! **DEPRECATED:** `watch-tasks` stays fully supported (nothing breaks for
-//! a subscriber that already uses it), but the **status event bus** is the
-//! supported way for another extension to watch this session:
-//! `pi.events.on('pig-bg-tasks:status', …)` for the flips, and
-//! `pi.events.emit('pig-bg-tasks:status.request', …)` to ask for the
-//! current status (see `src/ext/events.rs`). The ack says so
-//! (`"deprecated": true, "use": …`), so a new subscriber learns it at
-//! subscribe time. Removal, if it ever comes, is a separate change.
 
-use std::io::Read;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -65,11 +47,6 @@ pub struct ServerOpts {
     pub approver: Option<Approver>,
     /// Apply a parent's pushed policy, if this session mirrors one.
     pub on_policy_update: Option<PolicyApplier>,
-    /// Whether this session currently has tasks running — the state an
-    /// `op:"watch-tasks"` subscriber is snapshot in its ack and pushed on
-    /// every flip. Read live, like [`ServerOpts::policy`]: the registry
-    /// behind it is the source of truth for "busy".
-    pub tasks_busy: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 struct Running {
@@ -117,36 +94,6 @@ pub fn children() -> Vec<String> {
 }
 
 static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
-
-/// One accepted `watch-tasks` subscription. Events reach the subscriber's
-/// own connection through this channel, so [`broadcast_busy`] only ever
-/// hands a frame to a channel — a watcher that stopped reading can never
-/// stall a task start or a task exit (its own thread owns the socket
-/// write, bounded by the write timeout).
-struct Subscriber {
-    id: u64,
-    tx: mpsc::Sender<Value>,
-}
-
-/// The subscription registry: who watches this link, plus the last busy
-/// state pushed. `last` makes a *flip* the only thing that earns a frame
-/// (the frames are absolute `{"busy": …}` announcements, so a duplicate
-/// would be harmless — this just avoids the chatter).
-struct WatchState {
-    last: Option<bool>,
-    subs: Vec<Subscriber>,
-}
-
-static WATCH: Mutex<WatchState> = Mutex::new(WatchState {
-    last: None,
-    subs: Vec::new(),
-});
-static NEXT_WATCHER: AtomicU64 = AtomicU64::new(1);
-
-/// One link's subscription cap: a watcher costs blocking threads and a socket, and
-/// nothing in §B legitimately brings more than a handful of children to
-/// one session's link.
-const MAX_WATCHERS: usize = 32;
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -245,22 +192,7 @@ pub fn stop() {
 pub fn stop_with(reason: &str) {
     let previous = lock(&RUNNING).take();
     lock(&CHILDREN).clear();
-    // Dropping the subscribers' senders wakes every `watch-tasks` thread,
-    // which then drops its connection — subscribers never outlive the link.
-    let watchers = {
-        let mut w = lock(&WATCH);
-        let n = w.subs.len();
-        w.last = None;
-        w.subs.clear();
-        n
-    };
     let Some(running) = previous else { return };
-    if watchers > 0 {
-        crate::bg::dbg::trace(json!({
-            "phase": "link_watchers_dropped", "session": running.opts.session_id,
-            "watchers": watchers, "reason": reason
-        }));
-    }
     let session = running.opts.session_id.clone();
     let paths: Vec<String> = running
         .paths
@@ -349,72 +281,6 @@ pub fn broadcast_policy_now() -> usize {
     deliver_policy(&opts, &children)
 }
 
-/// Push this session's task busy state to every `watch-tasks` subscriber
-/// (`{"event":"task-busy","busy":…}` on each subscriber's own
-/// connection): busy = a task is running, not busy = nothing is. The task
-/// registry fires this when a task starts and when it stops, so a
-/// subscriber sees both directions.
-///
-/// No link ⇒ the call returns at once; with a link it always refreshes
-/// the remembered state (so a subscriber that arrives mid-task is told the
-/// truth) but only a *flip* earns a frame. No socket I/O on this path
-/// either way — the live read, the `last` compare-and-advance and the
-/// channel hand-off all happen under the WATCH lock (lock order: WATCH →
-/// registry; the registry's hooks call this with no registry lock held),
-/// so a start flip and an exit flip can never apply stale values out of
-/// order — and delivery is still just a channel hand-off, so the caller
-/// (a task's start or exit path) never waits on a peer.
-pub fn broadcast_busy() {
-    push_busy();
-}
-
-/// [`broadcast_busy`] on the calling thread, reporting how many
-/// subscribers the frame reached (tests / diagnostics).
-pub fn broadcast_busy_now() -> usize {
-    push_busy()
-}
-
-fn push_busy() -> usize {
-    // The link's live opts carry the busy-state closure; no link ⇒ no
-    // subscriber to tell (and `last` starts over with the next `start`).
-    let opts = {
-        let running = lock(&RUNNING);
-        match running.as_ref() {
-            Some(r) => r.opts.clone(),
-            None => return 0,
-        }
-    };
-    // Read the state even with nobody watching: it keeps `last` truthful,
-    // so a subscriber that arrives mid-task is told "busy" instead of a
-    // state that went stale while the set was empty. The read runs UNDER
-    // the WATCH lock, so the compare/advance below and the frames handed
-    // to subscribers can never be overtaken by a concurrent flip that
-    // read an older state (the stale-read-before-WATCH-lock race).
-    let mut w = lock(&WATCH);
-    let busy = (opts.tasks_busy)();
-    if w.last == Some(busy) {
-        return 0; // no flip, no frame
-    }
-    w.last = Some(busy);
-    let frame = json!({"v": PROTOCOL_VERSION, "event": "task-busy", "busy": busy});
-    let mut delivered = 0usize;
-    // A subscriber whose thread is gone fails the send and is dropped.
-    w.subs.retain(|s| {
-        if s.tx.send(frame.clone()).is_ok() {
-            delivered += 1;
-            true
-        } else {
-            false
-        }
-    });
-    if delivered > 0 {
-        crate::bg::dbg::trace(json!({
-            "phase": "link_task_busy", "busy": busy, "watchers": delivered
-        }));
-    }
-    delivered
-}
-
 /// One push per child: the policy snapshot is read once (the same live
 /// closure `op:"policy"` answers with), then each child gets one short
 /// dial — a failure there is that child's problem, not the switch's.
@@ -463,9 +329,6 @@ fn accept_loop(listener: Listener, opts: Arc<ServerOpts>, stopped: Arc<AtomicBoo
 
 /// Serve exactly one request frame and reply (one connection per request —
 /// the child dials per call, so asks never serialize behind each other).
-/// The single exception is `watch-tasks`: its ack is followed by that
-/// subscriber's event frames on the *same* connection, so this thread
-/// stays with the stream until the peer or the link goes away.
 fn serve(mut stream: Stream, opts: Arc<ServerOpts>) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
@@ -481,78 +344,8 @@ fn serve(mut stream: Stream, opts: Arc<ServerOpts>) {
             return;
         }
     };
-    match dispatch(&req, &opts) {
-        Action::Reply(reply) => {
-            let _ = write_line(&mut stream, &reply.to_string());
-        }
-        Action::Watch { ack, watch } => {
-            // A failed ack write drops `watch`, which unregisters it.
-            if write_line(&mut stream, &ack.to_string()).is_ok() {
-                stream_events(stream, watch);
-            }
-        }
-    }
-}
-
-/// What serving one request amounts to: a one-line reply (every op but
-/// one), or the `watch-tasks` ack plus the subscription that then streams
-/// this session's busy-state flips on that same connection.
-enum Action {
-    Reply(Value),
-    Watch { ack: Value, watch: Watch },
-}
-
-/// One live `watch-tasks` subscription: dropping it unregisters the
-/// subscriber (the ack never went out, or [`stream_events`] ended).
-struct Watch {
-    id: u64,
-    rx: mpsc::Receiver<Value>,
-}
-
-impl Drop for Watch {
-    fn drop(&mut self) {
-        lock(&WATCH).subs.retain(|s| s.id != self.id);
-    }
-}
-
-/// The subscription half has two independently blocking halves: this
-/// thread waits for frame channels, and a cloned socket waits for peer EOF.
-/// Peer death removes the subscriber (disconnecting the frame channel);
-/// link stop or a failed write shuts down the socket (waking the reader).
-/// No periodic liveness timeout is needed.
-fn stream_events(mut stream: Stream, watch: Watch) {
-    let mut peer = match stream.try_clone() {
-        Ok(peer) => peer,
-        Err(_) => {
-            drop(watch);
-            return;
-        }
-    };
-    let watch_id = watch.id;
-    std::thread::spawn(move || {
-        let mut probe = [0u8; 1];
-        loop {
-            match peer.read(&mut probe) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {} // one request per connection; stray bytes ignored
-            }
-        }
-        // Dropping this subscription's sender wakes the frame receiver.
-        lock(&WATCH).subs.retain(|s| s.id != watch_id);
-    });
-
-    let mut frames = 0usize;
-    while let Ok(frame) = watch.rx.recv() {
-        if write_line(&mut stream, &frame.to_string()).is_err() {
-            break; // peer gone mid-write
-        }
-        frames += 1;
-    }
-    let _ = stream.shutdown();
-    drop(watch); // unregister (no-op when stop/peer death already did)
-    crate::bg::dbg::trace(json!({
-        "phase": "link_watch_ended", "frames": frames
-    }));
+    let reply = dispatch(&req, &opts);
+    let _ = write_line(&mut stream, &reply.to_string());
 }
 
 fn ok(fields: Value) -> Value {
@@ -569,13 +362,13 @@ fn err(msg: &str) -> Value {
     json!({"v": PROTOCOL_VERSION, "ok": false, "error": msg})
 }
 
-fn dispatch(req: &Value, opts: &ServerOpts) -> Action {
+fn dispatch(req: &Value, opts: &ServerOpts) -> Value {
     let v = req.get("v").and_then(Value::as_u64).unwrap_or(0);
     if v != PROTOCOL_VERSION {
         crate::bg::dbg::trace(json!({"phase": "link_version_mismatch", "v": v}));
-        return Action::Reply(err(&format!(
+        return err(&format!(
             "unsupported link version {v} (expected {PROTOCOL_VERSION})"
-        )));
+        ));
     }
     let op = req.get("op").and_then(Value::as_str).unwrap_or("");
     // Positive evidence that THIS process served a request on its socket:
@@ -593,78 +386,12 @@ fn dispatch(req: &Value, opts: &ServerOpts) -> Action {
                 );
             }
             let policy = (opts.policy)();
-            Action::Reply(ok(json!({"policy": policy.to_value()})))
+            ok(json!({"policy": policy.to_value()}))
         }
-        "policy-update" => Action::Reply(handle_policy_update(req, opts)),
-        "ask" => Action::Reply(handle_ask(req, opts)),
-        "watch-tasks" => watch_tasks(opts),
-        other => Action::Reply(err(&format!("unknown op \"{other}\""))),
+        "policy-update" => handle_policy_update(req, opts),
+        "ask" => handle_ask(req, opts),
+        other => err(&format!("unknown op \"{other}\"")),
     }
-}
-
-/// Accept a `watch-tasks` subscription: the ack carries this session's
-/// current busy state, and every later flip arrives as an event frame on
-/// this same connection until the peer closes it or the link stops.
-///
-/// **Deprecated** (the ack carries the marker): the status event bus —
-/// `pig-bg-tasks:status` on `pi.events` — is the supported way to watch
-/// this session. This op keeps working unchanged for existing subscribers.
-///
-/// The subscriber is registered *before* the snapshot is read, so a flip
-/// in that window is already queued behind the ack — and the ack always
-/// reports the newest state the link knows (`last`), which [`push_busy`]
-/// keeps truthful even while nobody watches.
-fn watch_tasks(opts: &ServerOpts) -> Action {
-    let id = NEXT_WATCHER.fetch_add(1, Ordering::SeqCst);
-    let (tx, rx) = mpsc::channel();
-    let registered_last = {
-        let mut w = lock(&WATCH);
-        if w.subs.len() >= MAX_WATCHERS {
-            crate::bg::dbg::trace(json!({
-                "phase": "link_watch_refused", "why": "cap", "cap": MAX_WATCHERS
-            }));
-            return Action::Reply(err(&format!(
-                "this link already has {MAX_WATCHERS} task watchers"
-            )));
-        }
-        w.subs.push(Subscriber { id, tx });
-        w.last
-    };
-    // Read outside the lock — the busy-state closure takes the registry's.
-    let snapshot = (opts.tasks_busy)();
-    let busy = {
-        let w = lock(&WATCH);
-        if w.last != registered_last {
-            // A flip landed between the register and the snapshot: that
-            // frame is already queued for this subscriber — ack it.
-            w.last.unwrap_or(snapshot)
-        } else {
-            // Unchanged (or never pushed): the known state wins, and the
-            // snapshot only fills the very first subscriber's ack.
-            registered_last.unwrap_or(snapshot)
-        }
-    };
-    crate::bg::dbg::trace(json!({
-        "phase": "link_watch_started", "busy": busy, "deprecated": true
-    }));
-    Action::Watch {
-        ack: watch_ack(busy),
-        watch: Watch { id, rx },
-    }
-}
-
-/// The `watch-tasks` ack: the current busy state **plus the deprecation
-/// marker** — the status event bus (`pig-bg-tasks:status` on `pi.events`,
-/// `src/ext/events.rs`) is the supported way for another extension to
-/// watch this session. The marker rides the ack so a subscriber learns it
-/// at subscribe time; the op itself keeps serving every existing watcher
-/// exactly as before.
-fn watch_ack(busy: bool) -> Value {
-    ok(json!({
-        "busy": busy,
-        "deprecated": true,
-        "use": "pi.events.on('pig-bg-tasks:status')"
-    }))
 }
 
 /// A parent pushed its (now wider or narrower) permission level down this
@@ -741,7 +468,6 @@ fn handle_ask(req: &Value, opts: &ServerOpts) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bg::registry::{JobStatus, Registry};
     use crate::link::{client, Ask};
 
     fn opts(session: &str) -> ServerOpts {
@@ -755,23 +481,6 @@ mod tests {
             }),
             approver: None,
             on_policy_update: None,
-            // Overridden by the tests that watch; the default is "idle".
-            tasks_busy: Arc::new(|| false),
-        }
-    }
-
-    /// Wait for the next `task-busy` event and return its `busy` value.
-    fn busy_event(w: &mut client::Watch) -> bool {
-        match w.recv(Duration::from_secs(5)) {
-            client::Event::Frame(v) => {
-                assert_eq!(
-                    v.get("event").and_then(Value::as_str),
-                    Some("task-busy"),
-                    "{v}"
-                );
-                v.get("busy").and_then(Value::as_bool).expect("busy field")
-            }
-            other => panic!("expected a task-busy event, got {other:?}"),
         }
     }
 
@@ -1061,7 +770,6 @@ mod tests {
             on_policy_update: Some(Arc::new(move |sender, p| {
                 tx.send((sender.to_string(), p)).is_ok()
             })),
-            tasks_busy: Arc::new(|| false),
         });
         let child_path = link::endpoint("child-1");
         let child_listener = Listener::bind(&child_path).expect("child socket");
@@ -1139,231 +847,6 @@ mod tests {
         // Wake the child's accept loop so its thread drops the listener
         // (and the socket file with it), whatever the counts above were.
         let _ = link::Stream::connect(&child_path);
-    }
-
-    /// The `watch-tasks` ack carries the deprecation marker: a subscriber
-    /// learns AT SUBSCRIBE TIME that the status event bus is the supported
-    /// way to watch this session, while `busy` — the field every existing
-    /// consumer parses — is untouched.
-    #[test]
-    fn watch_ack_is_marked_deprecated_without_changing_busy() {
-        let ack = watch_ack(true);
-        assert_eq!(ack["busy"], true, "the parsed field is unchanged");
-        assert_eq!(ack["deprecated"], true);
-        assert_eq!(ack["use"], "pi.events.on('pig-bg-tasks:status')");
-        assert_eq!(
-            watch_ack(false)["busy"],
-            false,
-            "both states ack the same way"
-        );
-        // …and extra fields cannot break a consumer: both the Rust client
-        // and the Go test client read `busy` by name from the JSON object
-        // (a Go `json.Unmarshal` into a struct with `busy` only ignores
-        // everything else, as the JSON spec requires)
-        assert!(
-            ack.get("busy").is_some_and(|b| b.is_boolean()),
-            "busy stays a bool"
-        );
-    }
-
-    /// `watch-tasks` over the socket: the ack snapshots the current busy
-    /// state, every later flip arrives as a `task-busy` event on that same
-    /// connection (both directions), silence means "no flip" rather than a
-    /// dead link, a flip made while nobody watched is still told to a late
-    /// subscriber, and stopping the link closes the subscription.
-    #[test]
-    fn watchers_see_busy_and_not_busy() {
-        let _t = crate::link::test_mu::lock();
-        let busy = Arc::new(AtomicBool::new(false));
-        let mut o = opts("sess-watch");
-        {
-            let b = busy.clone();
-            o.tasks_busy = Arc::new(move || b.load(Ordering::SeqCst));
-        }
-        start(o);
-
-        // (a) subscribe: the ack carries the current state
-        let mut w = client::watch_tasks("sess-watch").expect("subscribe");
-        assert!(!w.busy(), "the ack snapshots an idle link");
-
-        // (b) busy → the flip reaches the open connection
-        busy.store(true, Ordering::SeqCst);
-        assert_eq!(broadcast_busy_now(), 1, "one watcher, one frame");
-        assert!(busy_event(&mut w), "a running task reads as busy");
-
-        // (c) and back → not busy
-        busy.store(false, Ordering::SeqCst);
-        assert_eq!(broadcast_busy_now(), 1, "the flip back lands too");
-        assert!(!busy_event(&mut w), "nothing running reads as not busy");
-
-        // (d) no flip ⇒ no frame: quiet, not dead
-        assert_eq!(broadcast_busy_now(), 0, "same state, no frame");
-        assert_eq!(w.recv(Duration::from_millis(300)), client::Event::Timeout);
-
-        // (e) the state stays truthful with NO watcher attached: a flip
-        //     into an empty set is remembered, so a late subscriber is
-        //     told the truth instead of a stale idle
-        stop();
-        drop(w); // its connection died with the link (see (f))
-        start({
-            let mut o2 = opts("sess-watch");
-            let b = busy.clone();
-            o2.tasks_busy = Arc::new(move || b.load(Ordering::SeqCst));
-            o2
-        });
-        busy.store(true, Ordering::SeqCst);
-        assert_eq!(broadcast_busy_now(), 0, "nobody is watching yet");
-        let mut w3 = client::watch_tasks("sess-watch").expect("late subscribe");
-        assert!(
-            w3.busy(),
-            "the ack carries the flip that happened unwatched"
-        );
-
-        // (f) a stopped link ends the subscription (the peer sees the close)
-        stop();
-        assert_eq!(w3.recv(Duration::from_secs(2)), client::Event::Closed);
-    }
-
-    /// Peer EOF is itself an event: dropping the client unregisters its
-    /// sender without waiting for another busy flip or a liveness interval.
-    #[test]
-    fn watcher_peer_close_unregisters_the_subscription() {
-        let _t = crate::link::test_mu::lock();
-        start(opts("sess-watch-peer-close"));
-        let watcher = client::watch_tasks("sess-watch-peer-close").expect("subscribe");
-        drop(watcher);
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while !lock(&WATCH).subs.is_empty() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(
-            lock(&WATCH).subs.is_empty(),
-            "peer EOF must disconnect the frame sender"
-        );
-        stop();
-    }
-
-    /// The task registry is what flips a watcher's state — the production
-    /// path end to end: a task starting ⇒ busy, the same task stopping ⇒
-    /// not busy, with no explicit broadcast anywhere in the test.
-    #[test]
-    fn registry_start_and_exit_flip_the_watched_state() {
-        let _t = crate::link::test_mu::lock();
-        let reg = Registry::new();
-        let mut o = opts("sess-watch-reg");
-        {
-            let live = reg.clone();
-            o.tasks_busy = Arc::new(move || {
-                let (running, _, _) = live.snapshot();
-                !running.is_empty()
-            });
-        }
-        start(o);
-
-        let mut w = client::watch_tasks("sess-watch-reg").expect("subscribe");
-        assert!(!w.busy(), "nothing is running yet");
-
-        let job = reg.new_running_job("bash-w1", "sleep 1", None, "/tmp/w1.log", "tc", "", true);
-        assert!(busy_event(&mut w), "a started task flips the link to busy");
-
-        job.mark_terminal(JobStatus::Completed, Some(0));
-        assert!(!busy_event(&mut w), "the stopped task flips it back");
-
-        // Still quiet afterwards — the flip already landed.
-        assert_eq!(w.recv(Duration::from_millis(300)), client::Event::Timeout);
-        stop();
-    }
-
-    /// THE stale-read regression: a busy-state read must not happen
-    /// outside the WATCH lock. While one flip is inside its live read, a
-    /// second flip may not start its own read — so two concurrent
-    /// start/exit notifications can never compare/advance `last` and hand
-    /// frames off out of order (the older read landing last and
-    /// suppressing the next real transition). Deterministic: the first
-    /// read parks on a channel the test controls, and the second caller
-    /// is asserted to make no progress until the first is released.
-    #[test]
-    fn a_busy_read_is_serialized_with_the_frame_handoff() {
-        let _t = crate::link::test_mu::lock();
-        use std::sync::atomic::AtomicUsize;
-
-        let gate = Arc::new(AtomicBool::new(false)); // armed AFTER the subscribe
-        let gated_reads = Arc::new(AtomicUsize::new(0));
-        let (entered_tx, entered_rx) = mpsc::channel::<()>();
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let release_rx = Arc::new(Mutex::new(release_rx)); // `Receiver` is not `Sync`
-
-        let mut o = opts("sess-read-serial");
-        {
-            let gate = gate.clone();
-            let gated_reads = gated_reads.clone();
-            let release_rx = release_rx.clone();
-            o.tasks_busy = Arc::new(move || {
-                if !gate.load(Ordering::SeqCst) {
-                    return false; // pre-arm reads (the subscribe ack): idle
-                }
-                let n = gated_reads.fetch_add(1, Ordering::SeqCst);
-                if n == 0 {
-                    // The flip under test: parks INSIDE the critical
-                    // section, reporting "busy" once released.
-                    let _ = entered_tx.send(());
-                    let _ = release_rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                    return true;
-                }
-                false // the concurrent flip reads the state after it moved on
-            });
-        }
-        start(o);
-        let mut w = client::watch_tasks("sess-read-serial").expect("subscribe");
-        assert!(!w.busy(), "the ack snapshots an idle link");
-
-        gate.store(true, Ordering::SeqCst);
-        let first = std::thread::spawn(broadcast_busy_now);
-        entered_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("first read entered");
-
-        let second = std::thread::spawn(broadcast_busy_now);
-        std::thread::sleep(Duration::from_millis(150));
-        assert_eq!(
-            gated_reads.load(Ordering::SeqCst),
-            1,
-            "the second flip must not start its read while the first is in flight"
-        );
-
-        release_tx.send(()).expect("release the first read");
-        assert_eq!(
-            first.join().expect("first flip"),
-            1,
-            "the busy frame landed"
-        );
-        assert_eq!(
-            second.join().expect("second flip"),
-            1,
-            "the idle frame landed"
-        );
-        // Frames arrive in the order the reads were allowed to finish:
-        // busy first, then not-busy — never the stale value applied last.
-        assert!(busy_event(&mut w), "the busy flip first");
-        assert!(!busy_event(&mut w), "…then the not-busy flip");
-        assert_eq!(w.recv(Duration::from_millis(300)), client::Event::Timeout);
-        stop();
-    }
-
-    /// The subscription cap refuses one watcher too many instead of
-    /// leaking a thread and a socket per connection without bound.
-    #[test]
-    fn watcher_cap_refuses_beyond_the_limit() {
-        let _t = crate::link::test_mu::lock();
-        start(opts("sess-cap"));
-        let mut held = Vec::new();
-        for _ in 0..MAX_WATCHERS {
-            held.push(client::watch_tasks("sess-cap").expect("subscribe within the cap"));
-        }
-        let e = client::watch_tasks("sess-cap").unwrap_err();
-        assert!(e.contains("task watchers"), "{e}");
-        drop(held);
-        stop();
     }
 
     /// A session that mirrors no parent refuses `policy-update`, and a

@@ -103,7 +103,6 @@ There are no periodic process-state, output-tail, output-size, or socket-livenes
 - Log chunks publish to per-log subscribers for progress updates, the WSL output relay, and the
   **64 MiB** output cap.
 - Startup readiness, output EOF, and kill grace use channels or condition variables.
-- The deprecated socket watcher pairs a blocking frame receiver with a blocking peer-EOF reader.
 
 Finite connection retries, accept-error backoff, and the one-shot hung-task timer remain. Session
 shutdown kills tracked process trees, and stale logs/scripts are swept after 24 hours.
@@ -248,9 +247,6 @@ emission, so a foreign listener cannot block job execution. Session reinstall cl
 request subscription. Shutdown removes both handlers and drains pending/in-flight emissions with a
 **2-second bound**, then releases the retained context.
 
-The socket `watch-tasks` operation remains for compatibility but is deprecated in favor of this
-bus.
-
 ## Delegated children
 
 When `PIG_PARENT_SESSION` identifies a parent session, the extension creates or connects to an
@@ -264,8 +260,6 @@ The parent link supports:
   child.
 - **Approval relay:** a headless child can forward an escalation to the parent's Deny-first dialog.
   A dismiss, denial, unreachable parent, or timeout fails closed.
-- **Legacy busy watching:** `watch-tasks` remains available but is deprecated in favor of the
-  status event bus.
 
 A session can be a child and a parent simultaneously. No additional model-facing tools are added.
 The endpoint name and the user's temp-directory boundary are the capability under this extension's

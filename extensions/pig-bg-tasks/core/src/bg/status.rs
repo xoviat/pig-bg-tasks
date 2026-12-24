@@ -1,12 +1,11 @@
 //! The busy-status seam: who to tell when this session's task-busy state
 //! flips. [`crate::bg::registry`] fires it from the same two places it
-//! fires the link's `broadcast_busy()` — a task starts, a task stops — and
-//! always with no lock held (the read below takes the registry's; the
-//! lock order registry → job state must keep holding).
+//! always has — a task starts, a task stops — and always with no lock held
+//! (the read below takes the registry's; the lock order registry → job
+//! state must keep holding).
 //!
-//! Two sinks exist: the link's `op:"watch-tasks"` (deprecated — see
-//! [`crate::link::server`]) and the extension's event-bus endpoints
-//! (`src/ext/events.rs`). This module is the SDK-free middle half: it owns
+//! The sink is the extension's event-bus endpoints (`src/ext/events.rs`).
+//! This module is the SDK-free middle half: it owns
 //! the **flip** rule — one notification mutex serializes the live registry
 //! read, the last-value compare-and-advance and the listener handoff, so
 //! two flips can never apply stale values out of order — and hands the
@@ -115,8 +114,7 @@ fn flipped(last: &mut Option<bool>, busy: bool) -> bool {
 }
 
 /// `busy` = at least one task in the registry runs (background AND
-/// foreground calls register there) — the same read the link's `tasks_busy`
-/// closure performs.
+/// foreground calls register there).
 pub fn is_busy() -> bool {
     let (running, _, _) = Registry::shared().snapshot();
     !running.is_empty()

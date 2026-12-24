@@ -14,14 +14,7 @@
 //!   which this session's user answers through this session's own dialog).
 //!   One socket transports *everything*: when this session's permission
 //!   level widens or narrows, the same endpoint pushes the new level out
-//!   as `op:"policy-update"` to every child that fetched a policy, and
-//!   `op:"watch-tasks"` subscribes a child to this session's **task busy
-//!   state** — the ack snapshots it (`busy` = a task is running) and every
-//!   later flip arrives as a `task-busy` event on that same connection
-//!   while the link runs. **Deprecated:** the status event bus
-//!   (`pi.events.on('pig-bg-tasks:status')`, `src/ext/events.rs`) supersedes
-//!   it — this op keeps serving existing subscribers and its ack carries
-//!   `"deprecated": true`.
+//!   as `op:"policy-update"` to every child that fetched a policy.
 //! - **Child side** ([`client`]): the presence of `PIG_PARENT_SESSION` in
 //!   the environment is what *makes* a session a child — it names the
 //!   immediate parent's session and therefore the endpoint to dial. A
@@ -41,11 +34,8 @@
 //! both ends, still in this plugin's own namespace.
 //!
 //! Wire: one JSON object per line, versioned by `v`.
-//! Requests are `{"v":1,"op":"policy"|"ask"|"policy-update"|"watch-tasks", …}`;
+//! Requests are `{"v":1,"op":"policy"|"ask"|"policy-update", …}`;
 //! replies are `{"v":1,"ok":true, …}` or `{"v":1,"ok":false,"error":"…"}`.
-//! A `watch-tasks` reply is followed by zero or more unsolicited event
-//! frames (`{"v":1,"event":"task-busy","busy":true|false}`) on that same
-//! connection — the only frames the server sends without being asked.
 
 pub mod client;
 pub mod server;
@@ -152,9 +142,8 @@ pub fn socket_dir() -> PathBuf {
 /// temp dir leaves) when it does not: a long id, or a temp dir as deep as
 /// macOS's `$TMPDIR`, would otherwise get no link at all. One socket per
 /// session transports everything that crosses the link — the child's
-/// `policy` fetch, the `ask` relay, the parent's `policy-update` when its
-/// permission level changes, and the child's `watch-tasks` subscription to
-/// this session's task busy state. Both ends derive the path from the
+/// `policy` fetch, the `ask` relay, and the parent's `policy-update` when
+/// its permission level changes. Both ends derive the path from the
 /// session id alone through this same function; the location is agreed
 /// on, never passed. Only a temp dir so deep that even the minimum hashed
 /// name cannot fit yields no link — refused identically on both sides.
