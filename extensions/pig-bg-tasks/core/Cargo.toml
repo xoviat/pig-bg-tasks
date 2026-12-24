@@ -3,7 +3,7 @@ resolver = "2"
 
 [package]
 name = "pig-bg-tasks-core"
-version = "0.3.10"
+version = "0.4.0"
 edition = "2021"
 license = "MIT"
 description = "Engine behind the pig-bg-tasks extension: policy model, spawn/runner, job registry, link, escalation, classification — deliberately pig-sdk-free so the same code builds inside WSL at job time."

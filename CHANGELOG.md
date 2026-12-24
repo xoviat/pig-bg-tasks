@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0] - 2026-12-23
 
 - **Event-driven supervision replaces periodic task/process polling** (`core/src/runner/proc.rs`,
   `core/src/bg/{handle,lifecycle,output,registry}.rs`, `core/src/link/{server,transport}.rs`,
