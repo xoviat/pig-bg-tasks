@@ -5,7 +5,7 @@
 //! is confined exactly like every other.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::bg::registry::{ForegroundSlot, JobSlot, Registry};
@@ -500,6 +500,20 @@ fn run_foreground(
     tcid: &str,
     wsl: bool,
 ) -> ToolResult {
+    // Subscribe before spawn so early bytes are retained for the quick
+    // window. The worker stays blocked until output, Start, or Stop — no
+    // one-second file-tail loop.
+    let streamer = {
+        let ctx2 = ctx.clone();
+        output::start_stream(
+            log_path.clone(),
+            Some(move |tail: &str| {
+                let _ = ctx2.on_update(ToolResult::Json(json!({
+                    "content": [{"type": "text", "text": tail}]
+                })));
+            }),
+        )
+    };
     let h = match proc::Handle::start(spec) {
         Ok(h) => h,
         Err(e) => {
@@ -523,22 +537,46 @@ fn run_foreground(
         false,
     );
 
-    // Foreground slot: Ctrl+Shift+B / timeout / steering flip to background.
+    // One channel carries every asynchronous state change. Blocking on it
+    // replaces the old 50 ms exit/pause/cancellation polling loop.
+    enum ForegroundEvent {
+        Exit(crate::bg::Exit),
+        Pause(BackgroundReason),
+        Cancel,
+    }
+    let (event_tx, event_rx) = std::sync::mpsc::channel();
     let pause_pending = Arc::new(AtomicBool::new(false));
-    let (pause_tx, pause_rx) = std::sync::mpsc::channel::<BackgroundReason>();
-    let timeout_tx = pause_tx.clone();
-    let slot_tx = Arc::new(Mutex::new(Some(pause_tx)));
     {
         let pending = pause_pending.clone();
+        let tx = event_tx.clone();
         reg.set_foreground(
             tcid,
             ForegroundSlot::new(move |r: BackgroundReason| {
                 pending.store(true, Ordering::SeqCst);
-                if let Some(tx) = slot_tx.lock().unwrap().as_ref() {
-                    let _ = tx.send(r);
-                }
+                let _ = tx.send(ForegroundEvent::Pause(r));
             }),
         );
+    }
+    std::thread::spawn({
+        let handle = handle.clone();
+        let tx = event_tx.clone();
+        move || {
+            let _ = tx.send(ForegroundEvent::Exit(handle.wait()));
+        }
+    });
+    // ProviderSignal exposes a real cancellation subscription. Keep its
+    // guard for the whole foreground wait; an already-cancelled signal
+    // publishes immediately.
+    let _cancel_subscription = ctx.signal().map(|signal| {
+        signal.subscribe(Arc::new({
+            let tx = event_tx.clone();
+            move || {
+                let _ = tx.send(ForegroundEvent::Cancel);
+            }
+        }))
+    });
+    if ctx_cancelled(ctx) {
+        let _ = event_tx.send(ForegroundEvent::Cancel);
     }
 
     let started = Instant::now();
@@ -547,20 +585,55 @@ fn run_foreground(
     let interactive = !reg.is_non_interactive();
     let mut streaming = false;
     let mut hinted = false;
-    let mut streamer: Option<crate::bg::output::Streamer> = None;
     #[allow(unused_assignments)] // every loop exit path assigns before break
     let mut outcome: Option<Result<String, String>> = None;
 
     loop {
-        // Exit?
-        if let Some(e) = handle.try_wait() {
-            lifecycle::finish_foreground_job(reg, &job, e.clone());
-            outcome = Some(finish_foreground(&rc, &e, &log_path, session_id, cfg, wsl));
-            break;
+        let now = Instant::now();
+        // Quick-completion window elapsed: enable the already-subscribed
+        // output worker and show the hint. This is a one-shot deadline.
+        if !streaming && now >= quick_end {
+            streaming = true;
+            streamer.start();
+            ui::show_background_hint(port.as_ref());
+            hinted = true;
+            continue;
         }
-        // Pause request (manual / steer / timeout)?
-        match pause_rx.try_recv() {
-            Ok(reason) => {
+        // Auto-background timer (interactive sessions only). Sending the
+        // pause onto the same channel keeps promotion ordering explicit.
+        if interactive && !pause_pending.load(Ordering::SeqCst) && now >= deadline {
+            pause_pending.store(true, Ordering::SeqCst);
+            let _ = event_tx.send(ForegroundEvent::Pause(BackgroundReason::Timeout));
+        }
+
+        let next_deadline = if !streaming {
+            Some(quick_end)
+        } else if interactive && !pause_pending.load(Ordering::SeqCst) {
+            Some(deadline)
+        } else {
+            None
+        };
+        let event = match next_deadline {
+            Some(at) => event_rx.recv_timeout(at.saturating_duration_since(Instant::now())),
+            None => event_rx
+                .recv()
+                .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
+        };
+        match event {
+            Ok(ForegroundEvent::Exit(e)) => {
+                lifecycle::finish_foreground_job(reg, &job, e.clone());
+                outcome = Some(finish_foreground(&rc, &e, &log_path, session_id, cfg, wsl));
+                break;
+            }
+            Ok(ForegroundEvent::Pause(reason)) => {
+                // Preserve the old loop's exit-first rule: if death and a
+                // pause race, finish the foreground command rather than
+                // manufacturing a background completion notification.
+                if let Some(e) = handle.try_wait() {
+                    lifecycle::finish_foreground_job(reg, &job, e.clone());
+                    outcome = Some(finish_foreground(&rc, &e, &log_path, session_id, cfg, wsl));
+                    break;
+                }
                 lifecycle::promote_to_background(reg, tcid, &job, true);
                 let head = match reason {
                     BackgroundReason::Manual => {
@@ -577,43 +650,23 @@ fn run_foreground(
                 outcome = Some(Ok(with_notes(&text, &escalation_notes(&rc))));
                 break;
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            Ok(ForegroundEvent::Cancel) => {
+                // A queued pause deliberately wins: the process must
+                // survive into the background.
+                if !pause_pending.load(Ordering::SeqCst) {
+                    handle.kill();
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                outcome = Some(Err("internal: foreground event channel closed".to_string()));
+                break;
+            }
         }
-        // Genuine cancel (Esc / turn abort) kills the tree — unless a pause
-        // was requested, in which case the process must survive into the
-        // background (the queued reason handles the promotion).
-        if !pause_pending.load(Ordering::SeqCst) && ctx_cancelled(ctx) {
-            handle.kill();
-        }
-        // Auto-background timer (interactive sessions only — there is nobody
-        // to background FOR in print/RPC mode, so the command simply runs out).
-        if interactive && !pause_pending.load(Ordering::SeqCst) && Instant::now() >= deadline {
-            pause_pending.store(true, Ordering::SeqCst);
-            let _ = timeout_tx.send(BackgroundReason::Timeout);
-        }
-        // Quick-completion window elapsed: stream progress + show the hint.
-        if !streaming && Instant::now() >= quick_end {
-            streaming = true;
-            ui::show_background_hint(port.as_ref());
-            hinted = true;
-            let ctx2 = ctx.clone();
-            streamer = Some(output::start_stream(
-                log_path.clone(),
-                Duration::from_secs(1),
-                Some(move |tail: &str| {
-                    let _ = ctx2.on_update(ToolResult::Json(json!({
-                        "content": [{"type": "text", "text": tail}]
-                    })));
-                }),
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(50));
     }
 
-    // Deferred cleanup (Go's defers): stop the poller, clear the hint,
-    // release the foreground slot (all exit paths — including the quick
-    // window, where Go leaked the slot).
+    // Deferred cleanup: stop the output worker, clear the hint, and release
+    // the foreground slot on every exit path.
     drop(streamer);
     if hinted {
         ui::clear_background_hint(port.as_ref());
@@ -795,6 +848,7 @@ mod tests {
     /// Only Git for Windows' `bash.exe` is eligible: the handshake is
     /// instrumented for the shell whose `0xC0000142` startup failure this
     /// retries, and for no other host/shell combination.
+    #[cfg(windows)]
     #[test]
     fn only_windows_git_bash_is_handshake_eligible() {
         // the Git for Windows layouts, wherever the install lives
@@ -830,12 +884,15 @@ mod tests {
         );
         // a `git` FILE component must not count (only a directory)
         assert!(!startup_probe_eligible(r"C:\tools\git.exe\bash.exe"));
-        // and the gate itself is Windows-only, whatever the path says
-        if !cfg!(windows) {
-            assert!(!startup_probe_eligible(
-                r"C:\Program Files\Git\bin\bash.exe"
-            ));
-        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn non_windows_hosts_never_use_the_msys_handshake() {
+        assert!(!startup_probe_eligible("/bin/bash"));
+        assert!(!startup_probe_eligible(
+            r"C:\Program Files\Git\bin\bash.exe"
+        ));
     }
 
     #[test]

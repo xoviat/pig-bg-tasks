@@ -51,7 +51,7 @@ PIG_HOME=<scratch-home> pig -ne -e "$(pwd)/extensions/pig-bg-tasks" -p   # piped
 
 # plain cargo — run inside the crate:
 cd extensions/pig-bg-tasks
-cargo test                            # 33 tests: 18 unit + 14 smoke + 1 Go-client (4 wsl tests self-ignore) — the engine's 178 unit tests live in core/
+cargo test                            # 33 tests: 18 unit + 14 smoke + 1 Go-client (4 wsl tests self-ignore) — the engine's 181 unit tests live in core/
 cargo clippy --all-targets -- -D warnings   # clippy gate: warnings are errors (both crates)
 cargo check --target x86_64-unknown-linux-gnu --all-targets   # Unix compile gate (rustup target add first)
 ```
@@ -102,8 +102,8 @@ nothing, and tasks launched with `run_in_background=true` are exempt by design: 
 not backgrounded-against-the-model's-plan.
 
 Logs: `%TEMP%\pi-bg-tasks\<taskId>.log` (the temp root is inside the workspace-write grant — a
-confined child writes its own log). Bare spawns are fd-direct (kernel moves the bytes); confined
-mxc spawns pump piped stdout/stderr into the same log. On a **Windows Git Bash** job that stderr
+confined child writes its own log). Bare and confined spawns both pump stdout/stderr through
+append-mode writers into the same log. On a **Windows Git Bash** job that stderr
 pump also carries the pre-start handshake described below, so a transient MSYS `0xC0000142`
 startup failure is retried instead of failing the job. **A command that no longer fits the
 platform's single-argument ceiling** — the Windows command line (32,767 UTF-16 units for
@@ -119,6 +119,16 @@ read-only grant for that one file (on Linux `/tmp` is not in the broad-read list
 auto-kill; `session_start` sweeps logs and stale payload scripts older than 24 h; `session_shutdown`
 silently kills everything (Job objects guarantee no
 orphans, even on hard extension death).
+
+**Supervision is event-driven.** Bare children use blocking `Child::wait`; confined jobs use an
+OS process-death notification (`waitid(WNOWAIT)` on Unix, a process-handle wait on Windows) followed
+by mxc's normal blocking reap/cleanup. Neither path holds the mxc kill mutex while idle or periodically
+calls `try_wait`. Foreground exit, pause, and cancellation share one channel with deadline-only
+timeouts. Every appended log chunk also publishes to per-log subscribers: foreground progress,
+the WSL output relay, and the 64 MiB output cap are driven by those events, not file-tail/size
+polling. Startup readiness and pump EOF use channels/condition variables, and the deprecated socket
+watcher pairs a blocking frame receiver with a blocking peer-EOF reader instead of a liveness timer.
+Remaining sleeps are finite connection retries/error backoff and the one-shot hung-task timer.
 
 ## Status event bus
 

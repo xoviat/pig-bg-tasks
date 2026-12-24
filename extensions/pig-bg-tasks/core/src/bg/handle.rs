@@ -9,6 +9,7 @@
 //! timed out"), minus the artificial delay.
 
 use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::bg::glock;
 
@@ -57,6 +58,9 @@ pub trait Handle: Send + Sync {
     fn wait(&self) -> Exit;
     /// Non-blocking terminal probe.
     fn try_wait(&self) -> Option<Exit>;
+    /// Block until terminal or the budget expires. A timeout is a deadline,
+    /// not a periodic process-state poll.
+    fn wait_timeout(&self, timeout: Duration) -> Option<Exit>;
 }
 
 /// Shared exit cell: the broadcast primitive behind [`Handle::wait`].
@@ -83,6 +87,29 @@ impl ExitState {
 
     pub fn get(&self) -> Option<Exit> {
         glock(&self.exit).clone()
+    }
+
+    /// Block until published or the budget expires.
+    pub fn wait_timeout(&self, timeout: Duration) -> Option<Exit> {
+        let deadline = Instant::now() + timeout;
+        let mut g = match self.exit.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        loop {
+            if let Some(e) = g.as_ref() {
+                return Some(e.clone());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (next, _) = self
+                .cv
+                .wait_timeout(g, deadline - now)
+                .unwrap_or_else(|p| p.into_inner());
+            g = next;
+        }
     }
 
     /// Block until published.

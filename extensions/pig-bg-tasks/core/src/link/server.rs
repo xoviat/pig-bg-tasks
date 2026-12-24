@@ -143,14 +143,10 @@ static WATCH: Mutex<WatchState> = Mutex::new(WatchState {
 });
 static NEXT_WATCHER: AtomicU64 = AtomicU64::new(1);
 
-/// One link's subscription cap: a watcher costs a thread and a socket, and
+/// One link's subscription cap: a watcher costs blocking threads and a socket, and
 /// nothing in §B legitimately brings more than a handful of children to
 /// one session's link.
 const MAX_WATCHERS: usize = 32;
-
-/// How often an open subscription checks whether its peer is still there
-/// (read probe) when no event is pending.
-const WATCH_PROBE_INTERVAL: Duration = Duration::from_millis(500);
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -519,44 +515,44 @@ impl Drop for Watch {
     }
 }
 
-/// The subscription half: push event frames to this one subscriber until
-/// it goes away or the link stops. The short read timeout doubles as a
-/// liveness probe — a peer that vanished surfaces as EOF (or an error) on
-/// the next tick, so a dead watcher is dropped without waiting for the
-/// next state flip to discover it.
+/// The subscription half has two independently blocking halves: this
+/// thread waits for frame channels, and a cloned socket waits for peer EOF.
+/// Peer death removes the subscriber (disconnecting the frame channel);
+/// link stop or a failed write shuts down the socket (waking the reader).
+/// No periodic liveness timeout is needed.
 fn stream_events(mut stream: Stream, watch: Watch) {
-    let _ = stream.set_read_timeout(Some(WATCH_PROBE_INTERVAL));
-    let mut probe = [0u8; 1];
-    let mut frames = 0usize;
-    loop {
-        match watch.rx.recv_timeout(WATCH_PROBE_INTERVAL) {
-            Ok(frame) => {
-                if write_line(&mut stream, &frame.to_string()).is_err() {
-                    break; // peer gone mid-write
-                }
-                frames += 1;
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => match stream.read(&mut probe) {
-                Ok(0) => break,                    // peer closed the connection
-                Ok(_) => {} // stray bytes — one request per connection, ignored
-                Err(e) if read_timed_out(&e) => {} // still alive, nothing pending
-                Err(_) => break, // broken connection
-            },
-            Err(mpsc::RecvTimeoutError::Disconnected) => break, // link stopped
+    let mut peer = match stream.try_clone() {
+        Ok(peer) => peer,
+        Err(_) => {
+            drop(watch);
+            return;
         }
+    };
+    let watch_id = watch.id;
+    std::thread::spawn(move || {
+        let mut probe = [0u8; 1];
+        loop {
+            match peer.read(&mut probe) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {} // one request per connection; stray bytes ignored
+            }
+        }
+        // Dropping this subscription's sender wakes the frame receiver.
+        lock(&WATCH).subs.retain(|s| s.id != watch_id);
+    });
+
+    let mut frames = 0usize;
+    while let Ok(frame) = watch.rx.recv() {
+        if write_line(&mut stream, &frame.to_string()).is_err() {
+            break; // peer gone mid-write
+        }
+        frames += 1;
     }
-    drop(watch); // unregister (no-op when stop already cleared the set)
+    let _ = stream.shutdown();
+    drop(watch); // unregister (no-op when stop/peer death already did)
     crate::bg::dbg::trace(json!({
         "phase": "link_watch_ended", "frames": frames
     }));
-}
-
-/// A read deadline (`SO_RCVTIMEO`) surfaces as `WouldBlock`/`TimedOut`.
-fn read_timed_out(e: &std::io::Error) -> bool {
-    matches!(
-        e.kind(),
-        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-    )
 }
 
 fn ok(fields: Value) -> Value {
@@ -1226,6 +1222,25 @@ mod tests {
         // (f) a stopped link ends the subscription (the peer sees the close)
         stop();
         assert_eq!(w3.recv(Duration::from_secs(2)), client::Event::Closed);
+    }
+
+    /// Peer EOF is itself an event: dropping the client unregisters its
+    /// sender without waiting for another busy flip or a liveness interval.
+    #[test]
+    fn watcher_peer_close_unregisters_the_subscription() {
+        let _t = crate::link::test_mu::lock();
+        start(opts("sess-watch-peer-close"));
+        let watcher = client::watch_tasks("sess-watch-peer-close").expect("subscribe");
+        drop(watcher);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !lock(&WATCH).subs.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            lock(&WATCH).subs.is_empty(),
+            "peer EOF must disconnect the frame sender"
+        );
+        stop();
     }
 
     /// The task registry is what flips a watcher's state — the production

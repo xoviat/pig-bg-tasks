@@ -3,6 +3,7 @@
 //! silent-kill path, and small helpers.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,7 +13,7 @@ use serde_json::json;
 use crate::bg::handle::Exit;
 use crate::bg::notify;
 use crate::bg::registry::{Job, JobStatus, Registry};
-use crate::bg::{KILL_GRACE_SECS, MAX_LOG_BYTES, OUTPUT_WATCH_INTERVAL_MS};
+use crate::bg::{KILL_GRACE_SECS, MAX_LOG_BYTES};
 
 // The concurrency cap is enforced ONLY by the atomic reservation
 // (`Registry::reserve_job_slot`): the cap check and the slot-taking
@@ -52,7 +53,7 @@ pub fn status_from_exit(e: &Exit) -> (JobStatus, Option<i32>) {
 /// Wire the completion watcher + output-cap watcher for a registered job.
 /// Single entry point: `run_in_background` and promotion funnel through here.
 pub fn start_background_job(reg: &Registry, job: &Arc<Job>, should_notify: bool) {
-    start_cap_watcher_with(job, Duration::from_millis(OUTPUT_WATCH_INTERVAL_MS));
+    start_cap_watcher_with(job, Duration::ZERO);
     if let Some(handle) = job.handle.clone() {
         let reg = reg.clone();
         let job = job.clone();
@@ -185,14 +186,10 @@ pub fn terminate_job_silently(reg: &Registry, job: &Arc<Job>, reason: &str) -> R
     let job = job.clone();
     std::thread::spawn(move || {
         if let Some(h) = &job.handle {
-            let deadline = Duration::from_secs(KILL_GRACE_SECS + 1);
-            let started = std::time::Instant::now();
-            loop {
-                if h.try_wait().is_some() || started.elapsed() >= deadline {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
+            // One bounded condition-variable wait: process exit wakes it
+            // immediately, and an unhealthy process costs only the grace
+            // deadline — no 25 ms polling loop.
+            let _ = h.wait_timeout(Duration::from_secs(KILL_GRACE_SECS + 1));
         }
         let _ = tx.send(());
         render_status_pill(&reg);
@@ -200,48 +197,58 @@ pub fn terminate_job_silently(reg: &Registry, job: &Arc<Job>, reason: &str) -> R
     rx
 }
 
-/// Poll the log size; past `MAX_LOG_BYTES` append a marker and kill the task
-/// so it cannot fill the disk.
-fn start_cap_watcher(job: &Arc<Job>, interval: Duration) {
-    let job = job.clone();
-    std::thread::spawn(move || {
-        loop {
-            std::thread::sleep(interval);
+/// Count process-output events and kill once the log crosses
+/// `MAX_LOG_BYTES`. Subscribing before the metadata snapshot closes the
+/// early-output gap: bytes already in the file contribute to the initial
+/// count, while subsequent pump events advance it atomically.
+fn start_output_cap(job: &Arc<Job>) {
+    if job.is_done() {
+        return;
+    }
+    let total = Arc::new(AtomicU64::new(0));
+    let capped = Arc::new(AtomicBool::new(false));
+    let on_bytes = {
+        let job = Arc::downgrade(job);
+        let total = total.clone();
+        let capped = capped.clone();
+        move |bytes: &[u8]| {
+            let seen = total.fetch_add(bytes.len() as u64, Ordering::SeqCst) + bytes.len() as u64;
+            if seen <= MAX_LOG_BYTES || capped.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let Some(job) = job.upgrade() else {
+                return;
+            };
             if job.is_done() {
                 return;
             }
-            let Ok(meta) = std::fs::metadata(&job.log_path) else {
-                continue; // log not created yet
-            };
-            if meta.len() <= MAX_LOG_BYTES {
-                continue;
-            }
-            // past the cap: marker + kill, then stop watching (the loop
-            // exits here, so no separate tripped flag is needed)
+            const MARKER: &[u8] =
+                "\n[bg-tasks] output exceeded the 64 MiB limit — task killed\n".as_bytes();
             if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&job.log_path) {
                 use std::io::Write;
-                let _ = f.write_all(
-                    "\n[bg-tasks] output exceeded the 64 MiB limit — task killed\n".as_bytes(),
-                );
+                if f.write_all(MARKER).is_ok() {
+                    crate::bg::output::publish_log(&job.log_path, MARKER);
+                }
             }
             job.set_stop_reason("output_limit");
             if let Some(h) = &job.handle {
                 h.kill();
             }
-            return;
         }
-    });
+    };
+    let subscription = crate::bg::output::subscribe_log(&job.log_path, on_bytes.clone());
+    if let Ok(meta) = std::fs::metadata(&job.log_path) {
+        total.fetch_max(meta.len(), Ordering::SeqCst);
+    }
+    job.set_output_subscription(subscription);
+    // Enforce an already-oversized file without inventing an output event.
+    on_bytes(&[]);
 }
 
-/// Test hook: cap watcher with an injected poll interval.
-#[cfg(test)]
-pub(crate) fn start_cap_watcher_with(job: &Arc<Job>, interval: Duration) {
-    start_cap_watcher(job, interval)
-}
-
-#[cfg(not(test))]
+/// Compatibility seam for the existing lifecycle tests. There is no
+/// interval anymore: the cap is driven entirely by output events.
 fn start_cap_watcher_with(job: &Arc<Job>, _interval: Duration) {
-    start_cap_watcher(job, Duration::from_millis(OUTPUT_WATCH_INTERVAL_MS))
+    start_output_cap(job)
 }
 
 /// Refresh the status-bar counts (`▶ 2 · ✓ 3 · ✗ 1`); clears the key when
@@ -587,6 +594,32 @@ mod tests {
             tail.contains("output exceeded the 64 MiB limit"),
             "tail: {tail}"
         );
+        let _ = std::fs::remove_file(&log);
+    }
+
+    #[test]
+    fn output_cap_is_driven_by_append_events() {
+        let reg = Registry::new();
+        let log = std::env::temp_dir().join("pi-bg-tasks-cap-event-test.log");
+        let f = std::fs::File::create(&log).unwrap();
+        f.set_len(MAX_LOG_BYTES).unwrap();
+        drop(f);
+        let handle = Arc::new(MockHandle::running());
+        let job = reg.new_running_job(
+            "bash-cap-event",
+            "chatty",
+            Some(handle.clone()),
+            log.to_str().unwrap(),
+            "",
+            "",
+            true,
+        );
+        start_cap_watcher_with(&job, Duration::ZERO);
+        assert!(!handle.was_killed(), "exactly at the cap is allowed");
+
+        crate::bg::output::publish_log(log.to_str().unwrap(), b"x");
+        assert!(handle.was_killed(), "the append event crosses the cap");
+        assert_eq!(job.stop_reason(), "output_limit");
         let _ = std::fs::remove_file(&log);
     }
 

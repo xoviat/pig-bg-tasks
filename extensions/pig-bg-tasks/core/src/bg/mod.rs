@@ -38,7 +38,6 @@ pub const OUTPUT_PREVIEW_CHARS: usize = 12_000;
 pub const TASK_OUTPUT_TAIL_CHARS: usize = 32 * 1024;
 pub const NOTIFY_TAIL_CHARS: i64 = 1_000;
 pub const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
-pub const OUTPUT_WATCH_INTERVAL_MS: u64 = 2_000;
 pub const KILL_GRACE_SECS: u64 = 5;
 pub const RECENT_TERMINAL_KEEP: usize = 20;
 /// The running-job cap: foreground AND background jobs both register in

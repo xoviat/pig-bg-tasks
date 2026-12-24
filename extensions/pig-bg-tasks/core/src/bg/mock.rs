@@ -65,6 +65,9 @@ impl Handle for MockHandle {
     fn try_wait(&self) -> Option<Exit> {
         self.state.get()
     }
+    fn wait_timeout(&self, timeout: std::time::Duration) -> Option<Exit> {
+        self.state.wait_timeout(timeout)
+    }
 }
 
 /// Records everything the UI/notification layer asks of the SDK.

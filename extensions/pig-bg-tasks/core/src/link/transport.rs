@@ -108,6 +108,20 @@ impl Stream {
         self.inner.set_write_timeout(d)
     }
 
+    /// Clone the underlying socket for a blocking peer-liveness reader.
+    /// The pending frame buffer belongs to the original protocol reader.
+    pub fn try_clone(&self) -> io::Result<Stream> {
+        self.inner.try_clone().map(|inner| Stream {
+            inner,
+            pending: Vec::new(),
+        })
+    }
+
+    /// Wake a blocking reader and close both directions of the socket.
+    pub fn shutdown(&self) -> io::Result<()> {
+        self.inner.shutdown(std::net::Shutdown::Both)
+    }
+
     /// Read one `\n`-terminated frame (bounded, `\r` tolerated), retaining
     /// every byte past the newline for the next call — a burst of frames
     /// arriving in ONE kernel read parses as the frames it contains.

@@ -5,7 +5,7 @@
 //!   arrive as pipes, so two pump threads append them to the log file (plan
 //!   §4: kernel-copy → userspace-copy divergence, same bytes);
 //! - **bare** (`danger-full-access`): `std::process` with `CREATE_NO_WINDOW`
-//!   and fd-direct handles (kernel moves the bytes — zero-copy, Go parity).
+//!   and piped output feeding the same log/event pumps as confined jobs.
 //!
 //! Every spawn joins (or falls back around) a `KILL_ON_JOB_CLOSE` job object,
 //! so `bg_stop` / session shutdown / a hard extension death take the whole
@@ -14,9 +14,11 @@
 //! eviction time would kill lingering grandchildren of an already-completed
 //! task, which today's behavior does not do).
 //!
-//! Exit production is a `try_wait` polling loop (20 ms) on both backends:
-//! `MxcProcess::wait(&mut)` would hold the mutex for the process's whole
-//! lifetime and deadlock `bg_stop`'s concurrent `kill(&mut)`.
+//! Exit production is event-driven on both backends. Bare children move
+//! into a blocking `Child::wait` thread. A confined watcher waits for the
+//! OS process-exit notification WITHOUT holding the mxc mutex, then calls
+//! `MxcProcess::wait` to reap and run the backend's normal cleanup. Kill
+//! therefore stays concurrent with wait without a `try_wait` polling loop.
 //!
 //! **Startup handshake + bounded retry (Windows Git Bash only):** a probed
 //! spec carries a [`StartupProbe`] — bash prints its marker on stderr *before*
@@ -50,8 +52,6 @@ use crate::bg::{Exit, ExitState, Handle as TaskHandle};
 use mxc_sdk::v1::{ContainerRequest, MxcProcess, SpawnOptions};
 
 use crate::runner::request;
-
-const POLL_MS: u64 = 20;
 
 fn g<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -96,6 +96,10 @@ pub struct StartupProbe {
     pub ready: Arc<AtomicBool>,
     /// Total attempts including the first (production value: 3).
     pub max_attempts: u32,
+    /// The current attempt's event channel. Shared by clones so the pump
+    /// can announce readiness even if the marker arrives before the spawn
+    /// loop starts its bounded receive.
+    ready_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<Observed>>>>,
 }
 
 impl StartupProbe {
@@ -104,6 +108,7 @@ impl StartupProbe {
             marker,
             ready: Arc::new(AtomicBool::new(false)),
             max_attempts: max_attempts.max(1),
+            ready_tx: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -115,6 +120,29 @@ impl StartupProbe {
 
     pub fn set_ready(&self, ready: bool) {
         self.ready.store(ready, Ordering::SeqCst);
+        if ready {
+            if let Some(tx) = g(&self.ready_tx).take() {
+                let _ = tx.send(Observed::Ready);
+            }
+        }
+    }
+
+    /// Send readiness now or as soon as the marker pump publishes it.
+    /// The second check under the mutex closes the set-before-register
+    /// race without any readiness polling.
+    fn on_ready(&self, tx: std::sync::mpsc::Sender<Observed>) {
+        let mut slot = g(&self.ready_tx);
+        if self.is_ready() {
+            drop(slot);
+            let _ = tx.send(Observed::Ready);
+            return;
+        }
+        *slot = Some(tx.clone());
+        if self.is_ready() {
+            *slot = None;
+            drop(slot);
+            let _ = tx.send(Observed::Ready);
+        }
     }
 }
 
@@ -164,10 +192,6 @@ enum Inner {
         term: RawHandle,
         #[cfg(windows)]
         job: Option<RawHandle>,
-        /// POSIX: no job objects — the direct child IS the kill target
-        /// (see module note for the tree-kill divergence).
-        #[cfg(not(windows))]
-        child: Arc<Mutex<Child>>,
     },
     Mxc {
         proc: Arc<Mutex<MxcProcess>>,
@@ -183,6 +207,7 @@ pub struct Handle {
     pid: u32,
     killed: Arc<AtomicBool>,
     exit: Arc<ExitState>,
+    pumps: Pumps,
     inner: Inner,
 }
 
@@ -206,10 +231,13 @@ impl TaskHandle for Handle {
     fn try_wait(&self) -> Option<Exit> {
         self.exit.get()
     }
+
+    fn wait_timeout(&self, timeout: Duration) -> Option<Exit> {
+        self.exit.wait_timeout(timeout)
+    }
 }
 
 enum Poll {
-    Running,
     Exited(i32),
     Err(String),
 }
@@ -230,14 +258,15 @@ fn kill_tree(inner: &Inner, pid: u32) {
             }
         },
         #[cfg(not(windows))]
-        Inner::Bare { child } => {
+        Inner::Bare { .. } => {
             // Whole tree: the child leads its own process group (see
             // `start_bare`), so the negative pid reaches grandchildren;
-            // the direct-child kill is the fallback (group already gone).
+            // the direct pid is the fallback (group already gone). The
+            // Child itself belongs to the blocking wait thread, not here.
             unsafe {
                 libc::kill(-(pid as i32), libc::SIGKILL);
+                libc::kill(pid as i32, libc::SIGKILL);
             }
-            let _ = g(child).kill();
         }
         Inner::Mxc { proc } => {
             let mut p = g(proc);
@@ -249,6 +278,12 @@ fn kill_tree(inner: &Inner, pid: u32) {
 }
 
 impl Handle {
+    /// Wait for both output pumps to reach EOF, up to `timeout`. Used by
+    /// output relays after process death; waits on a condvar, never polls.
+    pub fn drain_output(&self, timeout: Duration) -> bool {
+        self.pumps.drain(timeout)
+    }
+
     /// Spawn the command (the one spawn entry point).
     pub fn start(mut spec: Spec) -> Result<Handle, String> {
         let cleanup = std::mem::take(&mut spec.cleanup);
@@ -279,22 +314,10 @@ impl Handle {
     }
 
     fn start_bare(spec: Spec) -> Result<Handle, String> {
-        // fd-direct: one create/truncate handle for the child's stdout, and
-        // a SEPARATE append handle for stderr. The original shape (a dup of
-        // the stdout handle, "shared file position, Go parity") only holds
-        // while the child writes straight through the inherited handle:
-        // `wsl.exe` does not — it writes its two streams from independent
-        // positions, and the second stream then overwrote the log from
-        // offset 0 (observed: the wsl bootstrap's banner eaten by the
-        // runner's first stderr line, the cache-hit test failing on the
-        // missing banner). Append writes always land at the current end, so
-        // no writer can clobber another's bytes regardless of the child.
-        let out = File::create(&spec.log_path).map_err(|e| format!("proc: open log: {e}"))?;
-        let err = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&spec.log_path)
-            .map_err(|e| format!("proc: open log (stderr): {e}"))?;
+        // Both backends use append-mode pump writers: no stream can
+        // overwrite another stream's log bytes, and every appended chunk
+        // also feeds the event-driven log subscribers.
+        let _ = File::create(&spec.log_path).map_err(|e| format!("proc: open log: {e}"))?;
 
         let mut cmd = Command::new(&spec.argv[0]);
         cmd.args(&spec.argv[1..])
@@ -302,8 +325,8 @@ impl Handle {
             .env_clear()
             .envs(request::bare_env(&spec.env_extra))
             .stdin(Stdio::null())
-            .stdout(Stdio::from(out))
-            .stderr(Stdio::from(err));
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -318,13 +341,20 @@ impl Handle {
             // Windows KILL_ON_JOB_CLOSE job.
             cmd.process_group(0);
         }
-        let child = cmd.spawn().map_err(|e| format!("proc: start: {e}"))?;
+        let mut child = cmd.spawn().map_err(|e| format!("proc: start: {e}"))?;
         let pid = child.id();
+        let stdout = child
+            .stdout
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>);
+        let stderr = child
+            .stderr
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>);
 
-        let child = Arc::new(Mutex::new(child));
         let killed = Arc::new(AtomicBool::new(false));
         let exit = Arc::new(ExitState::new());
-        spawn_watcher(WatchKind::Bare(child.clone()), killed.clone(), exit.clone());
+        spawn_watcher(WatchKind::Bare(child), killed.clone(), exit.clone());
         #[cfg(windows)]
         let inner = {
             let job = unsafe { attach_pid(pid) }.map(RawHandle);
@@ -334,13 +364,21 @@ impl Handle {
             Inner::Bare { term, job }
         };
         #[cfg(not(windows))]
-        let inner = Inner::Bare { child };
-        Ok(Handle {
+        let inner = Inner::Bare {};
+        let mut started = Started {
             pid,
+            stdout,
+            stderr,
             killed,
             exit,
+            pumps: Pumps::default(),
             inner,
-        })
+        };
+        if let Err(e) = start_pumps(&mut started, &spec.log_path, None) {
+            started.kill();
+            return Err(e);
+        }
+        Ok(started.into_handle())
     }
 
     /// The confined spawn: one fresh `ContainerRequest` spawn per attempt,
@@ -396,19 +434,18 @@ impl Handle {
                 return Ok(started.into_handle());
             };
 
-            let deadline = Instant::now() + STARTUP_TIMEOUT;
-            let observed = loop {
-                if probe.is_ready() {
-                    break Observed::Ready;
-                }
-                if let Some(exit) = started.exit.get() {
-                    break Observed::Exit(exit);
-                }
-                if Instant::now() >= deadline {
-                    break Observed::Timeout;
-                }
-                std::thread::sleep(Duration::from_millis(POLL_MS));
-            };
+            // Two real events race on one channel: marker readiness from
+            // the stderr pump, and terminal exit from the ExitState. The
+            // only timeout is the startup deadline itself — no 20 ms loop.
+            let (observed_tx, observed_rx) = std::sync::mpsc::channel();
+            probe.on_ready(observed_tx.clone());
+            let exit_cell = started.exit.clone();
+            std::thread::spawn(move || {
+                let _ = observed_tx.send(Observed::Exit(exit_cell.wait()));
+            });
+            let observed = observed_rx
+                .recv_timeout(STARTUP_TIMEOUT)
+                .unwrap_or(Observed::Timeout);
 
             match observed {
                 // Still running AND handshaken: the payload may be mid-flight,
@@ -492,6 +529,7 @@ struct Started {
     stderr: Option<Box<dyn Read + Send>>,
     killed: Arc<AtomicBool>,
     exit: Arc<ExitState>,
+    pumps: Pumps,
     inner: Inner,
 }
 
@@ -502,6 +540,7 @@ impl Started {
             pid: self.pid,
             killed: self.killed,
             exit: self.exit,
+            pumps: self.pumps,
             inner: self.inner,
         }
     }
@@ -540,14 +579,33 @@ fn spawn_attempt(request: &ContainerRequest) -> Result<Started, String> {
     let stderr = proc.take_stderr();
     let killed = Arc::new(AtomicBool::new(false));
     let exit = Arc::new(ExitState::new());
+    #[cfg(windows)]
+    let wait = match unsafe { open_process_for_wait(pid) } {
+        Ok(handle) => RawHandle(handle),
+        Err(e) => {
+            let _ = proc.kill();
+            return Err(format!("proc: open process for wait: {e}"));
+        }
+    };
     let proc = Arc::new(Mutex::new(proc));
-    spawn_watcher(WatchKind::Mxc(proc.clone()), killed.clone(), exit.clone());
+    spawn_watcher(
+        WatchKind::Mxc {
+            proc: proc.clone(),
+            #[cfg(not(windows))]
+            pid,
+            #[cfg(windows)]
+            wait,
+        },
+        killed.clone(),
+        exit.clone(),
+    );
     Ok(Started {
         pid,
         stdout,
         stderr,
         killed,
         exit,
+        pumps: Pumps::default(),
         inner: Inner::Mxc { proc },
     })
 }
@@ -563,38 +621,76 @@ fn start_pumps(
 ) -> Result<Pumps, String> {
     let out_file = open_append(log_path)?;
     let err_file = open_append(log_path)?;
-    let out_done = Arc::new(AtomicBool::new(started.stdout.is_none()));
-    let err_done = Arc::new(AtomicBool::new(started.stderr.is_none()));
+    let pumps = Pumps::new(started.stdout.is_none(), started.stderr.is_none());
+    // One write-plus-publish critical section per job keeps subscriber
+    // order identical to append order across the two pump threads.
+    let write_lock = Arc::new(Mutex::new(()));
     if let Some(mut stream) = started.stdout.take() {
-        let done = out_done.clone();
+        let done = pumps.clone();
+        let log_path = log_path.to_string();
+        let write_lock = write_lock.clone();
         std::thread::spawn(move || {
-            pump(&mut stream, out_file);
-            done.store(true, Ordering::SeqCst);
+            pump(&mut stream, out_file, &log_path, write_lock);
+            done.finish_stdout();
         });
     }
     if let Some(mut stream) = started.stderr.take() {
-        let done = err_done.clone();
+        let done = pumps.clone();
+        let log_path = log_path.to_string();
         std::thread::spawn(move || {
             match probe {
-                Some(p) => pump_handshake(&mut stream, err_file, p),
-                None => pump(&mut stream, err_file),
+                Some(p) => pump_handshake(&mut stream, err_file, p, &log_path, write_lock),
+                None => pump(&mut stream, err_file, &log_path, write_lock),
             }
-            done.store(true, Ordering::SeqCst);
+            done.finish_stderr();
         });
     }
-    Ok(Pumps { out_done, err_done })
+    started.pumps = pumps.clone();
+    Ok(pumps)
 }
 
-/// Completion gate for an attempt's output pumps.
+/// Completion gate for an attempt's output pumps. Pump threads publish
+/// EOF to this condition variable; retry classification and output relays
+/// wait here instead of checking atomic flags on a timer.
+#[derive(Clone)]
 struct Pumps {
-    out_done: Arc<AtomicBool>,
-    err_done: Arc<AtomicBool>,
+    state: Arc<(Mutex<PumpProgress>, std::sync::Condvar)>,
+}
+
+struct PumpProgress {
+    stdout_done: bool,
+    stderr_done: bool,
+}
+
+impl Default for Pumps {
+    fn default() -> Self {
+        Self::new(true, true)
+    }
 }
 
 impl Pumps {
-    /// Both pumps reached EOF (all their bytes are in the log).
-    fn drained(&self) -> bool {
-        self.out_done.load(Ordering::SeqCst) && self.err_done.load(Ordering::SeqCst)
+    fn new(stdout_done: bool, stderr_done: bool) -> Self {
+        Self {
+            state: Arc::new((
+                Mutex::new(PumpProgress {
+                    stdout_done,
+                    stderr_done,
+                }),
+                std::sync::Condvar::new(),
+            )),
+        }
+    }
+
+    fn finish_stdout(&self) {
+        let (lock, cv) = &*self.state;
+        g(lock).stdout_done = true;
+        cv.notify_all();
+    }
+
+    fn finish_stderr(&self) {
+        let (lock, cv) = &*self.state;
+        g(lock).stderr_done = true;
+        cv.notify_all();
     }
 
     /// Bounded drain: `true` when BOTH pumps finished within `timeout`.
@@ -603,13 +699,21 @@ impl Pumps {
     /// then treat readiness as unknown (never retry).
     fn drain(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
-        while !self.drained() {
-            if Instant::now() >= deadline {
+        let (lock, cv) = &*self.state;
+        let mut state = g(lock);
+        loop {
+            if state.stdout_done && state.stderr_done {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
                 return false;
             }
-            std::thread::sleep(Duration::from_millis(2));
+            let (next, _) = cv
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|p| p.into_inner());
+            state = next;
         }
-        true
     }
 }
 
@@ -652,50 +756,107 @@ fn trace_retry(log_path: &str, attempt: u32, next_attempt: u32, pid: u32, exit: 
 }
 
 enum WatchKind {
-    Bare(Arc<Mutex<Child>>),
-    Mxc(Arc<Mutex<MxcProcess>>),
+    Bare(Child),
+    Mxc {
+        proc: Arc<Mutex<MxcProcess>>,
+        #[cfg(not(windows))]
+        pid: u32,
+        #[cfg(windows)]
+        wait: RawHandle,
+    },
 }
 
-/// Sole publisher of the exit cell: poll `try_wait` with brief lock holds
-/// (`kill` must stay concurrent) every [`POLL_MS`].
+/// Wait for the OS's process-exit notification without reaping the child
+/// and without holding the mxc mutex. `waitid(WNOWAIT)` is the POSIX
+/// equivalent of Windows' process-handle wait: it observes death but leaves
+/// the terminal status for `MxcProcess::wait` to consume and clean up.
+#[cfg(not(windows))]
+fn wait_for_process_exit(pid: u32) -> std::io::Result<()> {
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn wait_for_process_exit(wait: RawHandle) -> std::io::Result<()> {
+    use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+    let result = unsafe { WaitForSingleObject(wait.0, INFINITE) };
+    if result == windows::Win32::Foundation::WAIT_OBJECT_0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Reap through mxc AFTER the OS says the process died. The mutex is only
+/// held for this terminal cleanup, never while idle-waiting, so `kill()`
+/// remains able to take it and terminate the process.
+fn wait_mxc(proc: &Arc<Mutex<MxcProcess>>, waited: std::io::Result<()>) -> Poll {
+    if let Err(e) = waited {
+        // A notification failure is unusual (the platforms above provide
+        // these waits). The blocking reaper is still the authoritative
+        // terminal path; do not invent an exit or abandon the live child.
+        crate::bg::dbg::trace(serde_json::json!({
+            "phase": "process_exit_notification_failed", "err": e.to_string()
+        }));
+    }
+    let mut p = g(proc);
+    match p.wait() {
+        Ok(mxc_sdk::v1::WaitResult::Exited(code)) => Poll::Exited(code),
+        Ok(mxc_sdk::v1::WaitResult::TimedOut) => Poll::Exited(-1),
+        Err(e) => Poll::Err(e.to_string()),
+    }
+}
+
+/// Sole publisher of the exit cell. Every idle watcher sleeps in an OS or
+/// std blocking wait — there is no timer and no nonblocking probe loop.
 fn spawn_watcher(kind: WatchKind, killed: Arc<AtomicBool>, exit: Arc<ExitState>) {
-    std::thread::spawn(move || loop {
-        let poll = match &kind {
-            WatchKind::Bare(child) => {
-                let mut c = g(child);
-                match c.try_wait() {
-                    Ok(None) => Poll::Running,
-                    Ok(Some(status)) => Poll::Exited(status.code().unwrap_or(-1)),
-                    Err(e) => Poll::Err(e.to_string()),
-                }
-            }
-            WatchKind::Mxc(proc) => {
-                let mut p = g(proc);
-                match p.try_wait() {
-                    Ok(None) => Poll::Running,
-                    Ok(Some(code)) => Poll::Exited(code),
-                    Err(e) => Poll::Err(e.to_string()),
-                }
+    std::thread::spawn(move || {
+        let poll = match kind {
+            WatchKind::Bare(mut child) => match child.wait() {
+                Ok(status) => Poll::Exited(status.code().unwrap_or(-1)),
+                Err(e) => Poll::Err(e.to_string()),
+            },
+            WatchKind::Mxc {
+                proc,
+                #[cfg(not(windows))]
+                pid,
+                #[cfg(windows)]
+                wait,
+            } => {
+                #[cfg(windows)]
+                let waited = wait_for_process_exit(wait);
+                #[cfg(not(windows))]
+                let waited = wait_for_process_exit(pid);
+                wait_mxc(&proc, waited)
             }
         };
         match poll {
-            Poll::Running => std::thread::sleep(Duration::from_millis(POLL_MS)),
-            Poll::Exited(code) => {
-                exit.set(Exit {
-                    code,
-                    killed: killed.load(Ordering::SeqCst),
-                    err: None,
-                });
-                return;
-            }
-            Poll::Err(e) => {
-                exit.set(Exit {
-                    code: -1,
-                    killed: killed.load(Ordering::SeqCst),
-                    err: Some(e),
-                });
-                return;
-            }
+            Poll::Exited(code) => exit.set(Exit {
+                code,
+                killed: killed.load(Ordering::SeqCst),
+                err: None,
+            }),
+            Poll::Err(e) => exit.set(Exit {
+                code: -1,
+                killed: killed.load(Ordering::SeqCst),
+                err: Some(e),
+            }),
         }
     });
 }
@@ -717,8 +878,19 @@ fn open_append(path: &str) -> Result<File, String> {
         .map_err(|e| format!("proc: open log append: {e}"))
 }
 
-fn pump(stream: &mut dyn Read, mut file: File) {
-    let _ = std::io::copy(stream, &mut file);
+fn pump(stream: &mut dyn Read, mut file: File, log_path: &str, write_lock: Arc<Mutex<()>>) {
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        let _guard = g(&write_lock);
+        if file.write_all(&buf[..n]).is_err() {
+            break;
+        }
+        crate::bg::output::publish_log(log_path, &buf[..n]);
+    }
     let _ = file.flush();
 }
 
@@ -727,8 +899,14 @@ fn pump(stream: &mut dyn Read, mut file: File) {
 /// chunk by chunk, never line-buffered, so partial stderr lines keep
 /// streaming. After readiness every byte passes through unchanged,
 /// including later text that merely resembles the marker.
-fn pump_handshake(stream: &mut dyn Read, mut file: File, probe: StartupProbe) {
-    let mut scrub = Scrubber::new(probe.marker.clone(), probe.ready.clone());
+fn pump_handshake(
+    stream: &mut dyn Read,
+    mut file: File,
+    probe: StartupProbe,
+    log_path: &str,
+    write_lock: Arc<Mutex<()>>,
+) {
+    let mut scrub = Scrubber::with_probe(probe);
     let mut buf = [0u8; 16 * 1024];
     let mut out: Vec<u8> = Vec::with_capacity(buf.len());
     loop {
@@ -739,14 +917,20 @@ fn pump_handshake(stream: &mut dyn Read, mut file: File, probe: StartupProbe) {
         out.clear();
         scrub.feed(&buf[..n], &mut out);
         if !out.is_empty() {
-            let _ = file.write_all(&out);
+            let _guard = g(&write_lock);
+            if file.write_all(&out).is_ok() {
+                crate::bg::output::publish_log(log_path, &out);
+            }
         }
     }
     // A marker that never completed before EOF is real output: flush it.
     out.clear();
     scrub.finish(&mut out);
     if !out.is_empty() {
-        let _ = file.write_all(&out);
+        let _guard = g(&write_lock);
+        if file.write_all(&out).is_ok() {
+            crate::bg::output::publish_log(log_path, &out);
+        }
     }
     let _ = file.flush();
 }
@@ -759,15 +943,35 @@ struct Scrubber {
     pending: Vec<u8>,
     found: bool,
     ready: Arc<AtomicBool>,
+    ready_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<Observed>>>>,
 }
 
 impl Scrubber {
+    #[cfg(test)]
     fn new(marker: Vec<u8>, ready: Arc<AtomicBool>) -> Self {
         Self {
             marker,
             pending: Vec::new(),
             found: false,
             ready,
+            ready_tx: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn with_probe(probe: StartupProbe) -> Self {
+        Self {
+            marker: probe.marker,
+            pending: Vec::new(),
+            found: false,
+            ready: probe.ready,
+            ready_tx: probe.ready_tx,
+        }
+    }
+
+    fn publish_ready(&self) {
+        self.ready.store(true, Ordering::SeqCst);
+        if let Some(tx) = g(&self.ready_tx).take() {
+            let _ = tx.send(Observed::Ready);
         }
     }
 
@@ -781,7 +985,7 @@ impl Scrubber {
         if self.marker.is_empty() {
             // Degenerate marker: nothing to wait for, nothing to remove.
             self.found = true;
-            self.ready.store(true, Ordering::SeqCst);
+            self.publish_ready();
             out.extend_from_slice(input);
             return;
         }
@@ -791,7 +995,7 @@ impl Scrubber {
             out.extend_from_slice(&self.pending[i + self.marker.len()..]);
             self.pending.clear();
             self.found = true;
-            self.ready.store(true, Ordering::SeqCst);
+            self.publish_ready();
             return;
         }
         // No complete marker yet: keep only the longest suffix that could
@@ -883,6 +1087,12 @@ unsafe fn open_process_for_terminate(
 ) -> Result<windows::Win32::Foundation::HANDLE, String> {
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
     OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid).map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+unsafe fn open_process_for_wait(pid: u32) -> Result<windows::Win32::Foundation::HANDLE, String> {
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+    OpenProcess(PROCESS_SYNCHRONIZE, false, pid).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -1015,6 +1225,7 @@ pub(crate) mod testbench {
             stderr,
             killed,
             exit,
+            pumps: Pumps::default(),
             inner: Inner::Scripted,
         })
     }
@@ -1077,12 +1288,22 @@ mod tests {
     #[test]
     fn bare_echo_writes_log_and_exit_zero() {
         let log = std::env::temp_dir().join("pi-proc-echo.log");
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let subscription = crate::bg::output::subscribe_log(&log.to_string_lossy(), move |bytes| {
+            let _ = tx.send(bytes.to_vec());
+        });
         let h = Handle::start(bare_spec(&["cmd.exe", "/c", "echo PROC_OK"], &log)).expect("spawn");
         let e = h.wait();
         assert_eq!(e.code, 0, "{e:?}");
         assert!(!e.killed);
+        assert!(h.drain_output(Duration::from_secs(2)));
         let body = std::fs::read_to_string(&log).unwrap();
         assert!(body.contains("PROC_OK"), "{body:?}");
+        let event = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("output event");
+        assert!(String::from_utf8_lossy(&event).contains("PROC_OK"));
+        drop(subscription);
         let _ = std::fs::remove_file(&log);
     }
 
@@ -1160,12 +1381,22 @@ mod tests {
     #[test]
     fn bare_echo_writes_log_and_exit_zero_unix() {
         let log = std::env::temp_dir().join("pi-proc-echo-unix.log");
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let subscription = crate::bg::output::subscribe_log(&log.to_string_lossy(), move |bytes| {
+            let _ = tx.send(bytes.to_vec());
+        });
         let h = Handle::start(bare_spec(&["/bin/sh", "-c", "echo PROC_OK"], &log)).expect("spawn");
         let e = h.wait();
         assert_eq!(e.code, 0, "{e:?}");
         assert!(!e.killed);
+        assert!(h.drain_output(Duration::from_secs(2)));
         let body = std::fs::read_to_string(&log).unwrap();
         assert!(body.contains("PROC_OK"), "{body:?}");
+        let event = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("output event");
+        assert!(String::from_utf8_lossy(&event).contains("PROC_OK"));
+        drop(subscription);
         let _ = std::fs::remove_file(&log);
     }
 
@@ -1240,7 +1471,7 @@ mod tests {
         assert!(h.try_wait().is_none(), "still running");
 
         // The bg pattern: a waiter blocked in wait() while bg_stop kills —
-        // both sides must return promptly (polling design, no long lock).
+        // both sides must return promptly (blocking wait, no long lock).
         let t = std::time::Instant::now();
         std::thread::scope(|s| {
             s.spawn(|| {
@@ -1571,6 +1802,28 @@ mod tests {
             1,
             "a startup timeout is never retried"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn readiness_hands_over_a_still_running_attempt_without_waiting_for_exit() {
+        let _g = testbench::install(vec![testbench::Attempt {
+            stderr: marker("bg-ready-running"),
+            exit: None, // healthy long-running payload: no Exit event
+            ..Default::default()
+        }]);
+        let dir = log_dir("pi-proc-ready-running");
+        let log = dir.join("job.log");
+        let started = Instant::now();
+        let h = Handle::start(probe_spec(&log, marker("bg-ready-running")))
+            .expect("readiness, not process exit, accepts the attempt");
+        assert!(
+            started.elapsed() < STARTUP_TIMEOUT,
+            "the marker must wake the startup channel before the deadline"
+        );
+        assert!(h.try_wait().is_none(), "the payload is still running");
+        assert_eq!(testbench::kills(), 0, "a ready job is not timed out");
+        h.kill();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

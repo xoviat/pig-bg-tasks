@@ -18,8 +18,7 @@
 //! Usage: `pig-wsl-runner <payload.json>` (the bootstrap passes the path
 //! and drops `PIG_WSL_PAYLOAD` from the environment).
 
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
 use std::time::Duration;
 
 use pig_bg_tasks_core::bg::Handle as _;
@@ -29,10 +28,6 @@ use pig_bg_tasks_core::runner::proc::{self, Spec};
 use pig_bg_tasks_core::runner::request::{self, Target};
 use pig_bg_tasks_core::wsl::PAYLOAD_VERSION;
 use serde_json::Value;
-
-/// Poll interval for the exit check and the log tail (the host side uses
-/// the same 50 ms cadence).
-const POLL_MS: u64 = 50;
 
 fn main() {
     // Cache smoke: the bootstrap execs a cached release binary only after
@@ -197,6 +192,14 @@ fn run(job: &Job) -> i32 {
         spec.request = Some(req);
     }
 
+    // Relay each appended chunk directly from the process pumps. The
+    // subscription exists before spawn so no early output is missed, and
+    // an idle job has no log-tail timer at all.
+    let output = pig_bg_tasks_core::bg::output::subscribe_log(&log_path, |bytes| {
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(bytes);
+        let _ = out.flush();
+    });
     let handle = match proc::Handle::start(spec) {
         Ok(h) => h,
         Err(e) => {
@@ -205,19 +208,11 @@ fn run(job: &Job) -> i32 {
         }
     };
 
-    // Stream the spawn's log to stdout as it grows (the host tails the job
-    // log, which is this stdout relayed by wsl.exe), then propagate.
-    let mut file = File::open(&log_path).ok();
-    let mut pos = 0u64;
-    let exit = loop {
-        if let Some(e) = handle.try_wait() {
-            break e;
-        }
-        pos = pump(file.as_mut(), pos);
-        std::thread::sleep(Duration::from_millis(POLL_MS));
-    };
-    pump(file.as_mut(), pos);
-    drop(file);
+    // Exit and output EOF are both notifications. Give queued pipe bytes a
+    // bounded drain before dropping the relay and removing the inner log.
+    let exit = handle.wait();
+    let _ = handle.drain_output(Duration::from_secs(2));
+    drop(output);
     let _ = std::fs::remove_file(&log_path);
     if exit.code < 0 {
         127 // spawn/wait failure: never a success
@@ -340,32 +335,6 @@ fn passwd_home(user: &str, passwd: &str) -> Option<String> {
 fn crate_shell() -> Result<String, String> {
     pig_bg_tasks_core::runner::shell::resolve()
         .map_err(|e| format!("no usable sandbox runner on this host: {e}"))
-}
-
-/// Copy whatever is new in the log to stdout; returns the new offset.
-fn pump(file: Option<&mut File>, pos: u64) -> u64 {
-    let Some(f) = file else { return pos };
-    if f.seek(SeekFrom::Start(pos)).is_err() {
-        return pos;
-    }
-    let mut pos = pos;
-    let mut buf = [0u8; 8192];
-    let stdout = std::io::stdout();
-    loop {
-        match f.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                pos += n as u64;
-                let mut out = stdout.lock();
-                if out.write_all(&buf[..n]).is_err() {
-                    break; // reader gone (host teardown) — keep waiting for exit
-                }
-                let _ = out.flush();
-            }
-            Err(_) => break,
-        }
-    }
-    pos
 }
 
 /// The job id only names a temp log — keep it filename-safe.

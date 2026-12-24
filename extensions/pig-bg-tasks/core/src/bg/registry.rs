@@ -95,6 +95,10 @@ pub struct Job {
     state: Mutex<JobState>,
     done: Mutex<bool>,
     done_cv: Condvar,
+    /// Keeps the event-driven output-cap listener alive while running.
+    /// Terminal transition drops it; recent-job retention keeps no pump
+    /// callback alive.
+    output_subscription: Mutex<Option<crate::bg::output::LogSubscription>>,
 }
 
 impl Job {
@@ -187,6 +191,7 @@ impl Job {
             st.status = status;
             st.exit_code = exit_code;
         }
+        glock(&self.output_subscription).take();
         {
             let mut d = match self.done.lock() {
                 Ok(d) => d,
@@ -208,6 +213,16 @@ impl Job {
 
     pub fn is_done(&self) -> bool {
         *glock(&self.done)
+    }
+
+    pub(crate) fn set_output_subscription(&self, subscription: crate::bg::output::LogSubscription) {
+        *glock(&self.output_subscription) = Some(subscription);
+        // A fast process may have exited while its listener was being
+        // installed. mark_terminal could not clear a listener that did not
+        // exist yet, so close that race here.
+        if self.is_done() {
+            glock(&self.output_subscription).take();
+        }
     }
 
     /// Block until the job reaches a terminal state (broadcast — any number
@@ -479,6 +494,7 @@ impl Registry {
             }),
             done: Mutex::new(false),
             done_cv: Condvar::new(),
+            output_subscription: Mutex::new(None),
         })
     }
 

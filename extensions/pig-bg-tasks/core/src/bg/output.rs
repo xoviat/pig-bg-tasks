@@ -1,17 +1,17 @@
 //! Port of `internal/bg/output.go` — bounded tails (O(maxBytes), not
 //! O(fileSize)), ANSI/control stripping so job output cannot inject escapes
-//! into the TUI or the model context, and a live-tail poller that feeds the
-//! tool's update callback.
+//! into the TUI or the model context, and event-driven live streaming that
+//! feeds the tool's update callback.
 //!
 //! `strip_ansi` is a hand-rolled byte scanner instead of Go's three regexes
 //! — same language (CSI, OSC-to-BEL/ST, then C0/C1 controls keeping
 //! `\t \n \r`), no regex dependency.
 
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{mpsc, Arc, LazyLock, Mutex};
 
 const NO_OUTPUT: &str = "(no output yet)";
 
@@ -138,26 +138,127 @@ pub fn read_last_line(path: &str, scan_bytes: i64) -> String {
     String::new()
 }
 
-/// Polls a log's tail and invokes `on_update` only on change (the foreground
-/// progress stream). Stops cleanly; never holds the turn.
-pub struct Streamer {
-    stop: Arc<AtomicBool>,
+/// One output listener registered for a log path. Dropping it unregisters
+/// the callback; no background thread or timer is retained by the registry.
+pub struct LogSubscription {
+    path: String,
+    id: u64,
 }
 
-/// Poll `path` every `interval`, calling `on_update` with the bounded tail
-/// when it changed. `on_update` may be `None`.
-pub fn start_stream<F>(path: String, interval: Duration, on_update: Option<F>) -> Streamer
+type LogListener = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
+#[derive(Default)]
+struct LogListeners {
+    next_id: u64,
+    by_path: HashMap<String, Vec<(u64, LogListener)>>,
+}
+
+static LOG_LISTENERS: LazyLock<Mutex<LogListeners>> =
+    LazyLock::new(|| Mutex::new(LogListeners::default()));
+
+/// Subscribe to bytes as the process pumps append them to `path`.
+/// Callbacks run on an output pump and must return promptly; they are
+/// panic-contained so a consumer cannot kill the process's logging path.
+pub fn subscribe_log<F>(path: &str, listener: F) -> LogSubscription
+where
+    F: Fn(&[u8]) + Send + Sync + 'static,
+{
+    let mut all = LOG_LISTENERS.lock().unwrap_or_else(|e| e.into_inner());
+    all.next_id = all.next_id.wrapping_add(1);
+    let id = all.next_id;
+    all.by_path
+        .entry(path.to_string())
+        .or_default()
+        .push((id, Arc::new(listener)));
+    LogSubscription {
+        path: path.to_string(),
+        id,
+    }
+}
+
+impl Drop for LogSubscription {
+    fn drop(&mut self) {
+        let mut all = LOG_LISTENERS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(listeners) = all.by_path.get_mut(&self.path) {
+            listeners.retain(|(id, _)| *id != self.id);
+            if listeners.is_empty() {
+                all.by_path.remove(&self.path);
+            }
+        }
+    }
+}
+
+/// Fan one appended chunk out to the current subscribers. The listener
+/// list is cloned under the lock, then invoked outside it so a callback can
+/// safely subscribe, unsubscribe, or inspect job state.
+pub(crate) fn publish_log(path: &str, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    let listeners = {
+        let all = LOG_LISTENERS.lock().unwrap_or_else(|e| e.into_inner());
+        all.by_path.get(path).cloned()
+    };
+    for (_, listener) in listeners.into_iter().flatten() {
+        let panicked =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| listener(bytes))).is_err();
+        if panicked {
+            crate::bg::dbg::trace(serde_json::json!({
+                "phase": "output_listener_panicked", "log": path
+            }));
+        }
+    }
+}
+
+enum StreamEvent {
+    Start,
+    Output,
+    Stop,
+}
+
+/// An event-driven foreground progress stream. The subscription exists
+/// before process spawn; [`Streamer::start`] enables UI updates at the
+/// quick-window boundary. Output notifications coalesce to one pending
+/// event while the worker is busy, but there is no periodic file-tail poll.
+pub struct Streamer {
+    tx: mpsc::Sender<StreamEvent>,
+    _subscription: LogSubscription,
+}
+
+pub fn start_stream<F>(path: String, on_update: Option<F>) -> Streamer
 where
     F: Fn(&str) + Send + 'static,
 {
-    let stop = Arc::new(AtomicBool::new(false));
-    let flag = stop.clone();
+    let (tx, rx) = mpsc::channel();
+    let pending = Arc::new(AtomicBool::new(false));
+    let subscription = subscribe_log(&path, {
+        let tx = tx.clone();
+        let pending = pending.clone();
+        move |_| {
+            if !pending.swap(true, Ordering::SeqCst) {
+                let _ = tx.send(StreamEvent::Output);
+            }
+        }
+    });
     std::thread::spawn(move || {
+        let mut enabled = false;
         let mut last = String::new();
-        while !flag.load(Ordering::SeqCst) {
-            std::thread::sleep(interval);
-            if flag.load(Ordering::SeqCst) {
-                return;
+        while let Ok(event) = rx.recv() {
+            match event {
+                StreamEvent::Start => {
+                    enabled = true;
+                    pending.store(false, Ordering::SeqCst);
+                }
+                StreamEvent::Output => {
+                    pending.store(false, Ordering::SeqCst);
+                    if !enabled {
+                        continue;
+                    }
+                }
+                StreamEvent::Stop => return,
+            }
+            if !enabled {
+                continue;
             }
             let tail = read_bounded_tail(&path, 4096);
             if tail != last {
@@ -168,13 +269,22 @@ where
             }
         }
     });
-    Streamer { stop }
+    Streamer {
+        tx,
+        _subscription: subscription,
+    }
 }
 
 impl Streamer {
-    /// Release the poller (idempotent).
+    /// Begin updates and immediately snapshot the current tail.
+    pub fn start(&self) {
+        let _ = self.tx.send(StreamEvent::Start);
+    }
+
+    /// Stop the worker (idempotent). Dropping the subscription prevents
+    /// further output events; the Stop event wakes a blocked receiver now.
     pub fn stop(&self) {
-        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.tx.send(StreamEvent::Stop);
     }
 }
 
@@ -253,27 +363,32 @@ mod tests {
     }
 
     #[test]
-    fn streamer_fires_on_change_only() {
+    fn streamer_fires_on_output_events_only() {
         let p = scratch("stream", b"v1\n");
-        let updates = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let sink = updates.clone();
+        let (tx, rx) = mpsc::channel::<String>();
         let s = start_stream(
             p.clone(),
-            Duration::from_millis(15),
             Some(move |t: &str| {
-                sink.lock().unwrap().push(t.to_string());
+                let _ = tx.send(t.to_string());
             }),
         );
-        std::thread::sleep(Duration::from_millis(80));
+        s.start();
+        assert!(rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("initial snapshot")
+            .contains("v1"));
         std::fs::write(&p, b"v1\nv2\n").unwrap();
-        std::thread::sleep(Duration::from_millis(80));
+        publish_log(&p, b"v2\n");
+        assert!(rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("output event")
+            .contains("v2"));
         s.stop();
-        let got = updates.lock().unwrap().clone();
-        assert!(got.iter().any(|t| t.contains("v1")), "{got:?}");
-        assert!(got.iter().any(|t| t.contains("v2")), "{got:?}");
-        // no change after stop → count is bounded (not one per poll forever)
-        std::thread::sleep(Duration::from_millis(50));
-        assert_eq!(updates.lock().unwrap().len(), got.len());
+        drop(s); // unsubscribe as well as stopping the worker
+        publish_log(&p, b"v3\n");
+        assert!(rx
+            .recv_timeout(std::time::Duration::from_millis(50))
+            .is_err());
         std::fs::remove_file(&p).ok();
     }
 }

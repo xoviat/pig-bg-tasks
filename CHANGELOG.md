@@ -2,6 +2,30 @@
 
 ## [Unreleased]
 
+- **Event-driven supervision replaces periodic task/process polling** (`core/src/runner/proc.rs`,
+  `core/src/bg/{handle,lifecycle,output,registry}.rs`, `core/src/link/{server,transport}.rs`,
+  `core/src/bin/pig_wsl_runner.rs`, `src/ext/bash.rs`).
+  1. **Process exit is a blocking notification, never a 20 ms `try_wait` loop.** Bare children move
+     into `Child::wait`; confined watchers wait on a Windows process handle or POSIX
+     `waitid(WNOWAIT)` without holding the mxc mutex, then use `MxcProcess::wait` for the
+     authoritative reap and backend cleanup. Kill remains concurrent, and the blocking-wait kill
+     tests still pass.
+  2. **Foreground and startup orchestration use events.** Exit, pause, and cancellation share one
+     foreground channel; `recv_timeout` is used only for the actual quick-window/auto-background
+     deadlines. Startup readiness and process exit race on another channel, pump EOF has a condvar,
+     and kill grace uses `ExitState::wait_timeout` instead of 50/20/25/2 ms polling loops.
+  3. **Output has subscriptions, not tail/size pollers.** Bare and confined stdout/stderr now share
+     append-mode pump writers. Per-log subscriptions drive foreground progress, the WSL output
+     relay (with bounded output-EOF drain), and the 64 MiB output cap. Terminal jobs release their
+     cap subscriptions, and early output is accounted from the initial metadata snapshot.
+  4. **The deprecated socket watcher also sleeps on events.** A blocking frame receiver is paired
+     with a cloned socket's blocking EOF reader; peer death disconnects the subscription, while
+     link stop or write failure shuts down the socket. The 500 ms liveness probe is gone.
+  5. **Regression coverage** exercises bare output events, event-only streaming, initial and
+     appended-output cap enforcement, concurrent kill/wait, startup retry/drain, and the existing
+     full confined/bare smoke matrix. Remaining sleeps are finite dial retries/error backoff and
+     the one-shot hung-task timer.
+
 - **Review hardening: serialized busy flips, event-bus lifecycle + shutdown drain, an atomic
   32-job cap, shared payload scripts with a Linux E2BIG fallback, and unified Linux read-only
   roots** (`core/src/bg/status.rs`, `core/src/link/*`, `core/src/runner/payload.rs` (new),
