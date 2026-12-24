@@ -124,7 +124,11 @@ fn hosts_yml_path() -> Option<std::path::PathBuf> {
     #[cfg(windows)]
     {
         let appdata = std::env::var_os("APPDATA")?;
-        Some(std::path::Path::new(&appdata).join("GitHub CLI").join("hosts.yml"))
+        Some(
+            std::path::Path::new(&appdata)
+                .join("GitHub CLI")
+                .join("hosts.yml"),
+        )
     }
     #[cfg(not(windows))]
     {
@@ -265,7 +269,8 @@ fn cred_read_generic(target: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    const HOSTS: &str = "github.com:\n    git_protocol: ssh\n    users:\n        xoviat:\n    user: xoviat\n";
+    const HOSTS: &str =
+        "github.com:\n    git_protocol: ssh\n    users:\n        xoviat:\n    user: xoviat\n";
 
     #[test]
     fn parse_active_user_and_no_inline_token() {
@@ -287,7 +292,8 @@ mod tests {
 
     #[test]
     fn parse_scopes_to_the_named_host() {
-        let hosts = "example.com:\n    users:\n        eve:\n    user: eve\ngithub.com:\n    user: alice\n";
+        let hosts =
+            "example.com:\n    users:\n        eve:\n    user: eve\ngithub.com:\n    user: alice\n";
         let (user, _) = parse_hosts(hosts, "github.com");
         assert_eq!(user.as_deref(), Some("alice"));
     }
@@ -308,7 +314,10 @@ mod tests {
         std::env::remove_var("GH_TOKEN");
         std::env::set_var("GITHUB_TOKEN", "from-env-2");
         let env = gh_token_env();
-        assert_eq!(env, vec![("GITHUB_TOKEN".to_string(), "from-env-2".to_string())]);
+        assert_eq!(
+            env,
+            vec![("GITHUB_TOKEN".to_string(), "from-env-2".to_string())]
+        );
         std::env::remove_var("GITHUB_TOKEN");
     }
 

@@ -28,7 +28,10 @@ impl SendOptions {
     /// Parity defaults used by `SendTaskNotification`: deliverAs=steer,
     /// triggerTurn=true.
     pub fn steer() -> Self {
-        SendOptions { trigger_turn: true, deliver_as: "steer".to_string() }
+        SendOptions {
+            trigger_turn: true,
+            deliver_as: "steer".to_string(),
+        }
     }
 }
 

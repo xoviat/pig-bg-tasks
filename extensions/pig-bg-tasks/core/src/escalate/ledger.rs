@@ -39,7 +39,10 @@ pub fn record(session_id: &str, kind: Kind) {
     if session_id.is_empty() {
         return;
     }
-    lock().entry(session_id.to_string()).or_default().insert(kind);
+    lock()
+        .entry(session_id.to_string())
+        .or_default()
+        .insert(kind);
 }
 
 /// Spend one record; false when none exists. One-shot.

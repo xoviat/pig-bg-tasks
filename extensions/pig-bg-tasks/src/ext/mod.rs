@@ -14,9 +14,9 @@ pub mod tasks;
 use std::time::SystemTime;
 
 use crate::bg::registry::Registry;
-use pig_sdk::{CommandResult, Extension};
 use crate::policy::resolve_effective_mode;
 use crate::runner::converge::{Engine, State as ConvergeState};
+use pig_sdk::{CommandResult, Extension};
 use serde_json::Value;
 
 use port::port_for;
@@ -65,7 +65,11 @@ pub fn build() -> Extension {
     ext.command("sandbox", commands::SANDBOX_DESC, commands::sandbox_handler);
     ext.command_argument_completions("sandbox", commands::sandbox_completions);
     ext.command("bg", commands::BG_DESC, commands::bg_handler);
-    ext.command("bg-tasks", commands::BG_TASKS_DESC, commands::bg_tasks_handler);
+    ext.command(
+        "bg-tasks",
+        commands::BG_TASKS_DESC,
+        commands::bg_tasks_handler,
+    );
 
     // Ctrl+Shift+B (Ctrl+B itself is the editor's cursor-left and must not
     // be claimed).
@@ -98,10 +102,16 @@ pub fn build() -> Extension {
     // instead of queueing behind a long command. Deliberately NOT an abort:
     // aborting would kill the very process we are backgrounding.
     let _ = ext.on_event("input", |_ctx, data: &mut Value| {
-        let behavior = data.get("streamingBehavior").and_then(Value::as_str).unwrap_or("");
+        let behavior = data
+            .get("streamingBehavior")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let deliver_as = data.get("deliverAs").and_then(Value::as_str).unwrap_or("");
         if behavior == "steer" || deliver_as == "steer" {
-            crate::bg::ui::pause_all_foreground(Registry::shared(), crate::bg::BackgroundReason::Steer);
+            crate::bg::ui::pause_all_foreground(
+                Registry::shared(),
+                crate::bg::BackgroundReason::Steer,
+            );
         }
         None
     });
@@ -112,6 +122,10 @@ pub fn build() -> Extension {
         reg.set_notifier(port_for(ctx));
         reg.set_non_interactive(!ctx.has_ui());
         crate::bg::registry::sweep_stale_logs(SystemTime::now());
+        // …and the long-command payload scripts (same 24 h window): a
+        // script whose extension died before its exit hook could run is
+        // swept here, not only when the next long command converts.
+        crate::runner::payload::sweep_stale_scripts();
         if let Ok(home) = ctx.config_home() {
             if !home.is_empty() {
                 resolve::pin_config_home(home);
@@ -152,7 +166,12 @@ pub fn build() -> Extension {
         // helpers download lazily, after session start.
         let helpers = pig_sdk::get_agent_dir()
             .ok()
-            .map(|d| std::path::Path::new(&d).join("bin").to_string_lossy().into_owned())
+            .map(|d| {
+                std::path::Path::new(&d)
+                    .join("bin")
+                    .to_string_lossy()
+                    .into_owned()
+            })
             .unwrap_or_default();
         crate::runner::request::set_helpers_dir(&helpers);
         // ── The parent link (DELEGATED-WORKSPACES §B) ────────────────
@@ -192,32 +211,26 @@ pub fn build() -> Extension {
             let temp = std::env::temp_dir().to_string_lossy().into_owned();
             let approver: Option<crate::link::server::Approver> = if ctx.has_ui() {
                 let actx = ctx.clone();
-                Some(std::sync::Arc::new(
-                    move |ask: &crate::link::Ask| {
-                        // The child sends the byte-stable dialog title;
-                        // rebuild it only when a peer sent none.
-                        let title = if ask.title.is_empty() {
-                            crate::escalate::approval_title(
-                                "command",
-                                &ask.mode,
-                                &ask.justification,
-                                &ask.summary,
-                            )
-                        } else {
-                            ask.title.clone()
-                        };
-                        match crate::ext::resolve::dialog_decide(&actx, &title) {
-                            Ok(d) if d.choice.is_empty() => {
-                                Ok(crate::link::Verdict::Cancelled)
-                            }
-                            Ok(d) if d.choice == "Deny" => {
-                                Ok(crate::link::Verdict::Deny(d.reason))
-                            }
-                            Ok(_) => Ok(crate::link::Verdict::Allow),
-                            Err(e) => Err(e),
-                        }
-                    },
-                ))
+                Some(std::sync::Arc::new(move |ask: &crate::link::Ask| {
+                    // The child sends the byte-stable dialog title;
+                    // rebuild it only when a peer sent none.
+                    let title = if ask.title.is_empty() {
+                        crate::escalate::approval_title(
+                            "command",
+                            &ask.mode,
+                            &ask.justification,
+                            &ask.summary,
+                        )
+                    } else {
+                        ask.title.clone()
+                    };
+                    match crate::ext::resolve::dialog_decide(&actx, &title) {
+                        Ok(d) if d.choice.is_empty() => Ok(crate::link::Verdict::Cancelled),
+                        Ok(d) if d.choice == "Deny" => Ok(crate::link::Verdict::Deny(d.reason)),
+                        Ok(_) => Ok(crate::link::Verdict::Allow),
+                        Err(e) => Err(e),
+                    }
+                }))
             } else {
                 None
             };
@@ -229,11 +242,10 @@ pub fn build() -> Extension {
             // get no applier at all: there is no baseline to move.
             let on_policy_update: Option<crate::link::server::PolicyApplier> =
                 crate::link::parent_session().map(|_| {
-                    let applier: crate::link::server::PolicyApplier = std::sync::Arc::new(
-                        |sender: &str, policy: crate::link::Policy| {
+                    let applier: crate::link::server::PolicyApplier =
+                        std::sync::Arc::new(|sender: &str, policy: crate::link::Policy| {
                             crate::policy::inherit::apply_update(sender, &policy)
-                        },
-                    );
+                        });
                     applier
                 });
             crate::link::server::start(crate::link::server::ServerOpts {

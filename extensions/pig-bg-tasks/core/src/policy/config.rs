@@ -11,7 +11,7 @@ use std::sync::Mutex;
 
 use serde_json::Value;
 
-use crate::policy::{Mode, home_dir, is_mode};
+use crate::policy::{home_dir, is_mode, Mode};
 
 /// Mirrors the reference `SandboxConfig`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,7 +128,9 @@ fn validate(raw: serde_json::Map<String, Value>, source: &str, base: Config) -> 
         if !v.is_null() {
             match as_string_slice(v) {
                 Some(arr) => c.runner_command = Some(arr),
-                None => warnf(&format!("runnerCommand in {source} must be a string array; ignoring")),
+                None => warnf(&format!(
+                    "runnerCommand in {source} must be a string array; ignoring"
+                )),
             }
         }
     }
@@ -300,10 +302,7 @@ mod tests {
     #[test]
     fn reads_mode_and_probe() {
         with_home("mode", &|home| {
-            write(
-                home,
-                json!({"mode": "read-only", "probeTimeoutMs": 1500.0}),
-            );
+            write(home, json!({"mode": "read-only", "probeTimeoutMs": 1500.0}));
             let c = get(home);
             assert_eq!(c.mode, Mode::Readonly);
             assert_eq!(c.probe_timeout_ms, 1500);
@@ -413,7 +412,8 @@ mod tests {
             // a configured list ADDS to the defaults; it cannot drop them
             assert_eq!(c.extra_writable_dirs[..defaults.len()], defaults[..]);
             assert!(
-                c.extra_writable_dirs.contains(&crate::policy::canonical(&tmp)),
+                c.extra_writable_dirs
+                    .contains(&crate::policy::canonical(&tmp)),
                 "{:?}",
                 c.extra_writable_dirs
             );
@@ -433,7 +433,11 @@ mod tests {
         // exactly the four candidates, when they exist (same order)
         let go = crate::policy::canonical(&home_dir().join("go").to_string_lossy());
         let pkgs = crate::policy::canonical(
-            &home_dir().join("AppData").join("Local").join("Packages").to_string_lossy(),
+            &home_dir()
+                .join("AppData")
+                .join("Local")
+                .join("Packages")
+                .to_string_lossy(),
         );
         let cargo = crate::policy::canonical(&home_dir().join(".cargo").to_string_lossy());
         let rustup = crate::policy::canonical(&home_dir().join(".rustup").to_string_lossy());

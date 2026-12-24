@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use pig_bg_tasks_core::bg::Handle as _;
 use pig_bg_tasks_core::policy::{self, Mode};
+use pig_bg_tasks_core::runner::payload;
 use pig_bg_tasks_core::runner::proc::{self, Spec};
 use pig_bg_tasks_core::runner::request::{self, Target};
 use pig_bg_tasks_core::wsl::PAYLOAD_VERSION;
@@ -71,8 +72,8 @@ fn read_payload(path: &str) -> Result<Job, String> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| format!("[pig-wsl] payload: cannot read {path}: {e}"))?;
     let _ = std::fs::remove_file(path);
-    let v: Value = serde_json::from_str(&raw)
-        .map_err(|e| format!("[pig-wsl] payload: invalid JSON: {e}"))?;
+    let v: Value =
+        serde_json::from_str(&raw).map_err(|e| format!("[pig-wsl] payload: invalid JSON: {e}"))?;
     let version = v.get("version").and_then(Value::as_u64);
     if version != Some(PAYLOAD_VERSION) {
         return Err(format!(
@@ -98,14 +99,18 @@ fn read_payload(path: &str) -> Result<Job, String> {
     let mut write_roots = Vec::new();
     if let Some(roots) = v.get("write_roots").and_then(Value::as_array) {
         for r in roots {
-            let r = r
-                .as_str()
-                .ok_or_else(|| "[pig-wsl] payload: write_roots entries must be strings".to_string())?;
+            let r = r.as_str().ok_or_else(|| {
+                "[pig-wsl] payload: write_roots entries must be strings".to_string()
+            })?;
             write_roots.push(r.to_string());
         }
     }
     Ok(Job {
-        job: v.get("job").and_then(Value::as_str).unwrap_or("wsl").to_string(),
+        job: v
+            .get("job")
+            .and_then(Value::as_str)
+            .unwrap_or("wsl")
+            .to_string(),
         mode,
         command,
         cwd,
@@ -141,60 +146,57 @@ fn run(job: &Job) -> i32 {
             return 127;
         }
     };
-    let argv = vec![shell, "-c".to_string(), job.command.clone()];
-
-    // Both spawn paths get the same explicit environment (see `child_env`):
+    // The spawn's log (the pump below tails it) and the job spec — both
+    // spawn paths get the same explicit environment (see `child_env`):
     // the bare path layers it over the inherited one, the confined path
     // carries it into the request (mxc clears everything else).
-    let env = child_env();
-
-    let request = if policy::is_confined(mode) {
-        let mut req = request::build_request_for(Target::Linux, &argv, &job.cwd, &env, &roots);
-        // mxc refuses a grant the invoking user cannot read ("the invoking
-        // user does not have read access, so it cannot be delegated to the
-        // sandbox") — `/root` under mode 700 for a normal user is the common
-        // one — and such a path could not be read from the sandbox either.
-        // Absent paths are dropped for the same reason: a strict `--ro-bind`
-        // of a missing source would fail the spawn. The deny-by-default
-        // baseline still covers the system dirs, so nothing readable is
-        // lost by narrowing here.
-        if let Some(fs) = req.filesystem.as_mut() {
-            let dropped: Vec<String> = fs
-                .readonly_paths
-                .iter()
-                .filter(|p| std::fs::read_dir(p).is_err())
-                .cloned()
-                .collect();
-            if !dropped.is_empty() {
-                eprintln!(
-                    "[pig-wsl] dropping read-only roots the invoking user cannot read (or that do not exist): {}",
-                    dropped.join(" ")
-                );
-                fs.readonly_paths.retain(|p| std::fs::read_dir(p).is_ok());
-            }
-        }
-        Some(req)
-    } else {
-        None // danger-full-access: bare, exactly as on the host
-    };
-
     let log_path = std::env::temp_dir()
         .join(format!("pig-wsl-{}.log", sanitize(&job.job)))
         .to_string_lossy()
         .into_owned();
-    let spec = Spec {
-        argv,
+    let mut spec = Spec {
+        argv: vec![shell, "-c".to_string(), job.command.clone()],
         cwd: job.cwd.clone(),
-        env_extra: env,
+        env_extra: child_env(),
         log_path: log_path.clone(),
-        request,
+        request: None,
         // The in-WSL runner never takes the host's MSYS handshake: its
         // confined spawn is a Linux one and its bare spawn has no request.
         startup: None,
-        // No payload script on this side either: the command came in the
-        // JSON payload file, which the runner already unlinked.
+        // Filled below: over the kernel's per-argument ceiling the payload
+        // moves into a script file (the SAME shared definition the host
+        // uses) and `Spec.cleanup` owns it — unlinked when the spawn
+        // fails, and by the exit-waiting thread when the job ends.
         cleanup: Vec::new(),
     };
+    if let Err(e) = payload::move_payload_into_script(&mut spec, &job.job) {
+        // Fail-closed, like every payload error: the command never runs.
+        eprintln!("{e}");
+        return 2;
+    }
+
+    if policy::is_confined(mode) {
+        // The accessibility filter is centralized in `build_request_for`
+        // (it runs on this Linux host): unreadable or missing roots are
+        // dropped — `/root` under mode 700 is the common one — and FILE
+        // grants are checked by opening them, so a payload-script grant
+        // is never dropped by a `read_dir` on a file.
+        let mut req = request::build_request_for(
+            Target::Linux,
+            &spec.argv,
+            &spec.cwd,
+            &spec.env_extra,
+            &roots,
+        );
+        // A confined job must read its own payload script: `/tmp` (where
+        // the script lives) is not in the guest's broad-read list, so a
+        // read-only mode needs the explicit file grant.
+        if let Some(script) = spec.cleanup.first() {
+            payload::grant_script_read(&mut req, script);
+        }
+        spec.request = Some(req);
+    }
+
     let handle = match proc::Handle::start(spec) {
         Ok(h) => h,
         Err(e) => {
@@ -283,13 +285,10 @@ fn child_env() -> Vec<(String, String)> {
         out.push(("HOME".to_string(), home.to_string()));
     }
     if let Ok(path) = std::env::var("PATH") {
-        let cargo_bin = home
-            .as_deref()
-            .map(|h| format!("{h}/.cargo/bin"));
+        let cargo_bin = home.as_deref().map(|h| format!("{h}/.cargo/bin"));
         let path = match cargo_bin {
             Some(bin)
-                if std::path::Path::new(&bin).is_dir()
-                    && !path.split(':').any(|p| p == bin) =>
+                if std::path::Path::new(&bin).is_dir() && !path.split(':').any(|p| p == bin) =>
             {
                 format!("{bin}:{path}")
             }
@@ -376,7 +375,11 @@ fn sanitize(job: &str) -> String {
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .take(32)
         .collect();
-    if s.is_empty() { "job".to_string() } else { s }
+    if s.is_empty() {
+        "job".to_string()
+    } else {
+        s
+    }
 }
 
 /// Print a fail-closed message and exit (nothing ran).
@@ -397,7 +400,10 @@ mod tests {
     fn passwd_home_reads_the_home_field() {
         let passwd = "root:x:0:0:root:/root:/bin/bash\n\
                       xoviat:x:1000:1000::/home/xoviat:/bin/bash\n";
-        assert_eq!(passwd_home("xoviat", passwd).as_deref(), Some("/home/xoviat"));
+        assert_eq!(
+            passwd_home("xoviat", passwd).as_deref(),
+            Some("/home/xoviat")
+        );
         assert_eq!(passwd_home("root", passwd).as_deref(), Some("/root"));
         assert_eq!(passwd_home("nobody", passwd), None, "absent user");
         // malformed / homeless entries never produce a guess

@@ -24,13 +24,25 @@ pub struct Exit {
 
 impl Exit {
     pub fn code(code: i32) -> Self {
-        Exit { code, killed: false, err: None }
+        Exit {
+            code,
+            killed: false,
+            err: None,
+        }
     }
     pub fn killed(code: i32) -> Self {
-        Exit { code, killed: true, err: None }
+        Exit {
+            code,
+            killed: true,
+            err: None,
+        }
     }
     pub fn errored(msg: impl Into<String>) -> Self {
-        Exit { code: -1, killed: false, err: Some(msg.into()) }
+        Exit {
+            code: -1,
+            killed: false,
+            err: Some(msg.into()),
+        }
     }
 }
 

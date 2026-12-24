@@ -97,7 +97,12 @@ struct Snap {
 
 impl Snap {
     fn new() -> Self {
-        Snap { epoch: 0, desired: None, converged: None, last_err: None }
+        Snap {
+            epoch: 0,
+            desired: None,
+            converged: None,
+            last_err: None,
+        }
     }
 }
 
@@ -119,7 +124,9 @@ pub struct Engine {
 
 impl Default for Engine {
     fn default() -> Self {
-        Engine { snap: Mutex::new(Snap::new()) }
+        Engine {
+            snap: Mutex::new(Snap::new()),
+        }
     }
 }
 
@@ -235,12 +242,15 @@ impl Engine {
         } else {
             b.push_str(&format!(
                 " — converged: {}",
-                st.converged.as_ref().cloned().unwrap_or_else(|| st.desired.clone().unwrap_or_else(|| State {
-                    mode: Mode::WorkspaceWrite,
-                    workspace: String::new(),
-                    temp: String::new(),
-                    extras: Vec::new(),
-                }))
+                st.converged.as_ref().cloned().unwrap_or_else(|| st
+                    .desired
+                    .clone()
+                    .unwrap_or_else(|| State {
+                        mode: Mode::WorkspaceWrite,
+                        workspace: String::new(),
+                        temp: String::new(),
+                        extras: Vec::new(),
+                    }))
             ));
         }
         b
@@ -290,7 +300,10 @@ mod tests {
             state(Mode::WorkspaceWrite, "C:\\ws").to_string(),
             "workspace-write [C:\\ws ; C:\\Temp]"
         );
-        assert_eq!(state(Mode::Readonly, "C:\\ws").to_string(), "read-only (no writable dirs)");
+        assert_eq!(
+            state(Mode::Readonly, "C:\\ws").to_string(),
+            "read-only (no writable dirs)"
+        );
         assert_eq!(
             state(Mode::DangerFullAccess, "C:\\ws").to_string(),
             "danger-full-access (no writable dirs)"
@@ -321,10 +334,12 @@ mod tests {
         e.bind(state(Mode::WorkspaceWrite, &dir)).unwrap();
         assert_eq!(e.snapshot().epoch, 1);
         // distinct workspace → bump
-        e.bind(state(Mode::WorkspaceWrite, "C:\\other")).unwrap_err(); // missing dir
+        e.bind(state(Mode::WorkspaceWrite, "C:\\other"))
+            .unwrap_err(); // missing dir
         assert_eq!(e.snapshot().epoch, 2);
         // same again → no bump
-        e.bind(state(Mode::WorkspaceWrite, "C:\\other")).unwrap_err();
+        e.bind(state(Mode::WorkspaceWrite, "C:\\other"))
+            .unwrap_err();
         assert_eq!(e.snapshot().epoch, 2, "identical state does not bump");
         // mode flip → bump
         e.set_mode(Mode::Readonly);
@@ -349,7 +364,9 @@ mod tests {
     #[test]
     fn danger_bypasses_validation() {
         let e = engine();
-        let got = e.bind(state(Mode::DangerFullAccess, "C:\\missing\\ok")).unwrap();
+        let got = e
+            .bind(state(Mode::DangerFullAccess, "C:\\missing\\ok"))
+            .unwrap();
         assert_eq!(got.mode, Mode::DangerFullAccess);
         assert!(e.snapshot().last_err.is_none());
     }
@@ -364,10 +381,18 @@ mod tests {
         assert_eq!(epoch, 2, "initial epoch 1, mode change bumps to 2");
         let st = e.snapshot();
         assert_eq!(st.desired.as_ref().unwrap().mode, Mode::Readonly);
-        assert_eq!(st.converged.as_ref().unwrap().mode, Mode::Readonly, "no pending window");
+        assert_eq!(
+            st.converged.as_ref().unwrap().mode,
+            Mode::Readonly,
+            "no pending window"
+        );
         assert!(st.last_err.is_none());
         // /sandbox show parity: status line never says converging
-        assert!(!e.status_line().contains("converging"), "{}", e.status_line());
+        assert!(
+            !e.status_line().contains("converging"),
+            "{}",
+            e.status_line()
+        );
     }
 
     #[test]
@@ -409,7 +434,12 @@ mod invalidate_tests {
     fn invalidate_bumps_epoch_and_revalidates() {
         let e = Engine::default();
         let dir = std::env::temp_dir().to_string_lossy().into_owned();
-        let s = State { mode: Mode::WorkspaceWrite, workspace: dir, temp: "C:\\T".into(), extras: vec![] };
+        let s = State {
+            mode: Mode::WorkspaceWrite,
+            workspace: dir,
+            temp: "C:\\T".into(),
+            extras: vec![],
+        };
         e.start(s.clone());
         e.bind(s).unwrap(); // bind converges synchronously in the post-E13 design
         assert_eq!(e.snapshot().epoch, 1);

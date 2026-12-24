@@ -67,7 +67,9 @@ pub fn canonical(path: &str) -> String {
     if let Ok(c) = dunce::canonicalize(path) {
         return c.to_string_lossy().into_owned();
     }
-    lexical_clean(Path::new(path)).to_string_lossy().into_owned()
+    lexical_clean(Path::new(path))
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Lexical `filepath.Clean` equivalent (Go falls back to it when
@@ -160,7 +162,10 @@ mod tests {
             // existing path → canonical (no \\?\ prefix thanks to dunce)
             let c = canonical("C:\\Windows\\.");
             assert!(!c.contains("\\\\?\\"), "{c}");
-            assert!(c.ends_with('\\') || c.eq_ignore_ascii_case("c:\\windows"), "{c}");
+            assert!(
+                c.ends_with('\\') || c.eq_ignore_ascii_case("c:\\windows"),
+                "{c}"
+            );
             // nonexistent → lexical clean
             let n = canonical("C:\\no\\such\\dir\\..\\..\\x");
             assert!(!n.contains(".."), "{n}");
@@ -205,7 +210,10 @@ mod tests {
             resolve_effective_mode(Some(Mode::Readonly), Mode::WorkspaceWrite),
             Mode::Readonly
         );
-        assert_eq!(resolve_effective_mode(None, Mode::WorkspaceWrite), Mode::WorkspaceWrite);
+        assert_eq!(
+            resolve_effective_mode(None, Mode::WorkspaceWrite),
+            Mode::WorkspaceWrite
+        );
         // a mirrored child takes the parent's mode as its baseline and can
         // only narrow it
         inherit::set("parent".into(), Mode::WorkspaceWrite, vec![]);
@@ -219,7 +227,10 @@ mod tests {
             Mode::WorkspaceWrite,
             "nothing widens a child past its parent"
         );
-        assert_eq!(resolve_effective_mode(Some(Mode::Readonly), Mode::DangerFullAccess), Mode::Readonly);
+        assert_eq!(
+            resolve_effective_mode(Some(Mode::Readonly), Mode::DangerFullAccess),
+            Mode::Readonly
+        );
         inherit::clear();
     }
 }

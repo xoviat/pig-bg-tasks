@@ -24,7 +24,9 @@ fn wider_modes(effective: Mode) -> &'static [Mode] {
 /// Whether `requested` is a strictly wider mode than `effective`.
 /// Same-table check for the denial gate and approval.
 pub fn is_strictly_wider(effective: Mode, requested: &str) -> bool {
-    wider_modes(effective).iter().any(|m| m.as_str() == requested)
+    wider_modes(effective)
+        .iter()
+        .any(|m| m.as_str() == requested)
 }
 
 /// The approval select list. Deny comes first: the host dialog rests on the
@@ -142,7 +144,9 @@ pub struct Decision {
 /// The approval ask: `(title, options, optional deny-reason prompt)` →
 /// [`Decision`]. Named because the trait object's shape trips clippy's
 /// type-complexity gate.
-pub type Ask = Box<dyn Fn(&str, &[&str], Option<&DenialReasonPrompt>) -> Result<Decision, String> + Send + Sync>;
+pub type Ask = Box<
+    dyn Fn(&str, &[&str], Option<&DenialReasonPrompt>) -> Result<Decision, String> + Send + Sync,
+>;
 
 /// The approval channel: hasUI + one ask (select → optional Deny reason).
 pub struct Ui {
@@ -152,7 +156,10 @@ pub struct Ui {
 
 impl Ui {
     pub fn headless() -> Self {
-        Ui { has_ui: false, ask: Box::new(|_, _, _| Err("headless".to_string())) }
+        Ui {
+            has_ui: false,
+            ask: Box::new(|_, _, _| Err("headless".to_string())),
+        }
     }
 }
 
@@ -258,10 +265,19 @@ mod tests {
         assert!(is_strictly_wider(Mode::Readonly, "workspace-write"));
         assert!(is_strictly_wider(Mode::Readonly, "danger-full-access"));
         assert!(!is_strictly_wider(Mode::Readonly, "read-only"));
-        assert!(is_strictly_wider(Mode::WorkspaceWrite, "danger-full-access"));
+        assert!(is_strictly_wider(
+            Mode::WorkspaceWrite,
+            "danger-full-access"
+        ));
         assert!(!is_strictly_wider(Mode::WorkspaceWrite, "read-only"));
-        assert!(!is_strictly_wider(Mode::DangerFullAccess, "workspace-write"));
-        assert!(!is_strictly_wider(Mode::DangerFullAccess, "danger-full-access"));
+        assert!(!is_strictly_wider(
+            Mode::DangerFullAccess,
+            "workspace-write"
+        ));
+        assert!(!is_strictly_wider(
+            Mode::DangerFullAccess,
+            "danger-full-access"
+        ));
     }
 
     #[test]
@@ -269,10 +285,16 @@ mod tests {
         assert!(validate_args(None, None).is_ok());
         assert!(validate_args(Some("workspace-write"), Some("needed")).is_ok());
         let e = validate_args(Some("workspace-write"), None).unwrap_err();
-        assert!(e.contains("sandbox_permissions was sent without justification"), "{e}");
+        assert!(
+            e.contains("sandbox_permissions was sent without justification"),
+            "{e}"
+        );
         assert!(e.starts_with("invalid escalation: this call was rejected before execution"));
         let e = validate_args(None, Some("needed")).unwrap_err();
-        assert!(e.contains("justification was sent without sandbox_permissions"), "{e}");
+        assert!(
+            e.contains("justification was sent without sandbox_permissions"),
+            "{e}"
+        );
         let e = validate_args(Some("workspace-write"), Some("   ")).unwrap_err();
         assert!(e.contains("justification was empty"), "{e}");
     }
@@ -284,7 +306,10 @@ mod tests {
         assert_eq!(normalize_value(Some("  ")), (String::new(), false));
         assert_eq!(normalize_value(Some("null")), (String::new(), false));
         assert_eq!(normalize_value(Some("NULL")), (String::new(), false));
-        assert_eq!(normalize_value(Some(" workspace-write ")), ("workspace-write".into(), true));
+        assert_eq!(
+            normalize_value(Some(" workspace-write ")),
+            ("workspace-write".into(), true)
+        );
     }
 
     #[test]
@@ -297,7 +322,8 @@ mod tests {
             applied_marker(Mode::WorkspaceWrite),
             "[sandbox: this call ran with a one-shot escalation to \"workspace-write\"; the approval covered this call only — later calls are confined again]"
         );
-        assert!(ignored_marker(Mode::WorkspaceWrite).contains("no sandbox denial was recorded for this session"));
+        assert!(ignored_marker(Mode::WorkspaceWrite)
+            .contains("no sandbox denial was recorded for this session"));
         assert!(escalation_hint_marker().starts_with("[sandbox: escalation available"));
         assert_eq!(sanitize_denial_reason("  a \n b  "), "a b");
         assert_eq!(sanitize_denial_reason(""), "");
@@ -336,24 +362,36 @@ mod tests {
         assert!(e.contains("no approval channel is available"), "{e}");
         assert!(e.contains("/sandbox workspace-write"), "{e}");
         // cancelled
-        let ui = Ui { has_ui: true, ask: Box::new(|_, _, _| Ok(Decision::default())) };
+        let ui = Ui {
+            has_ui: true,
+            ask: Box::new(|_, _, _| Ok(Decision::default())),
+        };
         let e = approve(&req(Mode::Readonly, "workspace-write"), &ui).unwrap_err();
         assert!(e.contains("was cancelled"), "{e}");
         // deny without reason
         let ui = Ui {
             has_ui: true,
             ask: Box::new(|_, _, _| {
-                Ok(Decision { choice: "Deny".into(), reason: String::new() })
+                Ok(Decision {
+                    choice: "Deny".into(),
+                    reason: String::new(),
+                })
             }),
         };
         let e = approve(&req(Mode::Readonly, "danger-full-access"), &ui).unwrap_err();
-        assert!(e.contains("the user rejected escalating this command to \"danger-full-access\""), "{e}");
+        assert!(
+            e.contains("the user rejected escalating this command to \"danger-full-access\""),
+            "{e}"
+        );
         assert!(e.contains("do not retry with a different mode"), "{e}");
         // deny with reason → appended
         let ui = Ui {
             has_ui: true,
             ask: Box::new(|_, _, _| {
-                Ok(Decision { choice: "Deny".into(), reason: "  never\noutside ".into() })
+                Ok(Decision {
+                    choice: "Deny".into(),
+                    reason: "  never\noutside ".into(),
+                })
             }),
         };
         let e = approve(&req(Mode::Readonly, "workspace-write"), &ui).unwrap_err();
@@ -362,12 +400,17 @@ mod tests {
         let ui = Ui {
             has_ui: true,
             ask: Box::new(|title, options, prompt| {
-                assert!(title.starts_with("Sandbox escalation: allow this command under \"workspace-write\"?"));
+                assert!(title.starts_with(
+                    "Sandbox escalation: allow this command under \"workspace-write\"?"
+                ));
                 assert!(title.contains("Reason: need it"));
                 assert!(title.contains("Command: echo hi"));
                 assert_eq!(options, ["Deny", "Allow once"]);
                 assert!(prompt.is_some());
-                Ok(Decision { choice: "Allow once".into(), reason: String::new() })
+                Ok(Decision {
+                    choice: "Allow once".into(),
+                    reason: String::new(),
+                })
             }),
         };
         assert_eq!(
@@ -383,7 +426,10 @@ mod tests {
             ask: Box::new(|title, _, _| {
                 let line = title.lines().last().unwrap().to_string();
                 assert!(line.chars().count() <= "Command: ".len() + 201, "{line}");
-                Ok(Decision { choice: "Allow once".into(), reason: String::new() })
+                Ok(Decision {
+                    choice: "Allow once".into(),
+                    reason: String::new(),
+                })
             }),
         };
         let mut r = req(Mode::Readonly, "workspace-write");

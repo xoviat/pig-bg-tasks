@@ -23,7 +23,7 @@
 
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::policy::Mode;
@@ -202,8 +202,8 @@ pub fn runner_cache_key() -> Result<String, String> {
         let rel = file.strip_prefix(&dir).unwrap_or(file);
         h.update(rel.to_string_lossy().as_bytes());
         h.update([0u8]);
-        let body = std::fs::read(file)
-            .map_err(|e| format!("wsl: cannot hash {}: {e}", file.display()))?;
+        let body =
+            std::fs::read(file).map_err(|e| format!("wsl: cannot hash {}: {e}", file.display()))?;
         h.update(&body);
         h.update([0u8]);
     }
@@ -212,8 +212,8 @@ pub fn runner_cache_key() -> Result<String, String> {
 
 /// Every `*.rs` under `dir`, recursively (sorted by the caller).
 fn collect_rust_sources(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let entries = std::fs::read_dir(dir)
-        .map_err(|e| format!("wsl: cannot read {}: {e}", dir.display()))?;
+    let entries =
+        std::fs::read_dir(dir).map_err(|e| format!("wsl: cannot read {}: {e}", dir.display()))?;
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
@@ -279,7 +279,10 @@ pub fn build_spec(
         // bootstrap appends `/<distro>/<key>`), so the build cost is paid
         // once per extension version — that version's first job — and every
         // later job execs the cached release build without touching cargo.
-        ("PIG_WSL_CACHE_BASE".to_string(), translate_path(&runner_cache_base().to_string_lossy())?),
+        (
+            "PIG_WSL_CACHE_BASE".to_string(),
+            translate_path(&runner_cache_base().to_string_lossy())?,
+        ),
         ("PIG_WSL_CACHE_KEY".to_string(), runner_cache_key()?),
     ];
     if *mode == Mode::WorkspaceWrite {
@@ -351,7 +354,9 @@ fn write_payload(job_id: &str, payload: &Value) -> Result<PathBuf, String> {
 /// aborted before the runner started). Same window as stale logs.
 fn sweep_payloads(dir: &std::path::Path) {
     use crate::bg::STALE_LOG_MAX_AGE_SECS;
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     let now = std::time::SystemTime::now();
     for entry in entries.flatten() {
         let path = entry.path();
@@ -587,7 +592,11 @@ mod tests {
     fn state(mode: Mode) -> ConvergeState {
         ConvergeState {
             mode,
-            workspace: if cfg!(windows) { r"C:\ws\repo".into() } else { "/ws/repo".into() },
+            workspace: if cfg!(windows) {
+                r"C:\ws\repo".into()
+            } else {
+                "/ws/repo".into()
+            },
             temp: std::env::temp_dir().to_string_lossy().into_owned(),
             extras: vec![],
         }
@@ -609,7 +618,10 @@ mod tests {
         );
         assert_eq!(translate_path(r"\\wsl$\Ubuntu\tmp").unwrap(), "/tmp");
         // case-insensitive prefix, as Windows paths are
-        assert_eq!(translate_path(r"\\WSL.LOCALHOST\Ubuntu\home").unwrap(), "/home");
+        assert_eq!(
+            translate_path(r"\\WSL.LOCALHOST\Ubuntu\home").unwrap(),
+            "/home"
+        );
     }
 
     #[test]
@@ -654,30 +666,55 @@ mod tests {
         // installs rust when cargo is absent, and puts cargo on the JOB's PATH
         // (the cache fast path execs before any later export could happen)
         assert!(s.contains(r#"[ ! -x "$HOME/.cargo/bin/cargo" ]"#), "{s}");
-        assert!(path_export < fast, "cargo must be on PATH before the fast-path exec: {s}");
+        assert!(
+            path_export < fast,
+            "cargo must be on PATH before the fast-path exec: {s}"
+        );
         // danger-full-access jobs get a working passwordless sudo (no tty in
         // a job): live probe, root-provisioned, visudo-validated, mode-gated
-        assert!(s.contains("\"mode\": \"danger-full-access\""),
-            "sudo provisioning is gated on the danger payload: {s}");
+        assert!(
+            s.contains("\"mode\": \"danger-full-access\""),
+            "sudo provisioning is gated on the danger payload: {s}"
+        );
         assert!(s.contains("NOPASSWD:ALL"), "{s}");
-        assert!(s.contains("visudo -cf"), "the grant is validated before install: {s}");
+        assert!(
+            s.contains("visudo -cf"),
+            "the grant is validated before install: {s}"
+        );
         assert!(s.contains("/etc/sudoers.d/pig-wsl-"), "{s}");
         // RELEASE binary, from source, freshness keyed on the CONTENT key
         // (not mtimes), published atomically, exec bit restored on both sides
-        assert!(s.contains(".pig-wsl-key"), "freshness is content-keyed: {s}");
-        assert!(!s.contains("-newer"), "mtime freshness cannot disagree with the content key: {s}");
+        assert!(
+            s.contains(".pig-wsl-key"),
+            "freshness is content-keyed: {s}"
+        );
+        assert!(
+            !s.contains("-newer"),
+            "mtime freshness cannot disagree with the content key: {s}"
+        );
         assert!(s.contains("pig-wsl-runner.tmp.$$"), "atomic publish: {s}");
         assert!(
             s.matches("chmod +x").count() >= 2,
             "strip/cp drop the exec bit — both sides must be fixed: {s}"
         );
-        assert!(s.contains("using the cached release runner"), "a cache hit is visible in the job log: {s}");
+        assert!(
+            s.contains("using the cached release runner"),
+            "a cache hit is visible in the job log: {s}"
+        );
         // the install list is the ONE definition (template substitution)
-        assert!(!s.contains("@APT_PACKAGES@"), "the template must be substituted: {s}");
+        assert!(
+            !s.contains("@APT_PACKAGES@"),
+            "the template must be substituted: {s}"
+        );
         assert!(s.contains(APT_PACKAGES), "{s}");
         // hands over to the runner with the payload, dropping every job var
         assert!(s.contains(r#"exec "$BIN" "$PAYLOAD""#), "{s}");
-        assert!(s.contains("unset PIG_WSL_PAYLOAD PIG_WSL_RUNNER_DIR PIG_WSL_CACHE_BASE PIG_WSL_CACHE_KEY"), "{s}");
+        assert!(
+            s.contains(
+                "unset PIG_WSL_PAYLOAD PIG_WSL_RUNNER_DIR PIG_WSL_CACHE_BASE PIG_WSL_CACHE_KEY"
+            ),
+            "{s}"
+        );
     }
 
     /// The cache key is content-addressed and deterministic: same sources,
@@ -693,8 +730,15 @@ mod tests {
         let dir = runner_dir().expect("runner dir");
         let mut inputs = vec![dir.join("Cargo.toml"), dir.join("Cargo.lock")];
         collect_rust_sources(&dir.join("src"), &mut inputs).expect("walk");
-        assert!(inputs.len() > 20, "expected the whole source tree: {}", inputs.len());
-        assert!(inputs.iter().any(|p| p.ends_with("bin/pig_wsl_runner.rs")), "{inputs:?}");
+        assert!(
+            inputs.len() > 20,
+            "expected the whole source tree: {}",
+            inputs.len()
+        );
+        assert!(
+            inputs.iter().any(|p| p.ends_with("bin/pig_wsl_runner.rs")),
+            "{inputs:?}"
+        );
     }
 
     /// The cache lives in pig's own cache tree, in this plugin's namespace.
@@ -703,7 +747,10 @@ mod tests {
         let base = runner_cache_base();
         let s = base.to_string_lossy();
         assert!(s.contains("pig-bg-tasks"), "{s}");
-        assert!(s.ends_with("wsl-runner") || s.ends_with("wsl-runner\\"), "{s}");
+        assert!(
+            s.ends_with("wsl-runner") || s.ends_with("wsl-runner\\"),
+            "{s}"
+        );
         // config root resolution never produces a bare relative path
         assert!(base.is_absolute(), "{s}");
     }
@@ -725,17 +772,27 @@ mod tests {
             "testjob1",
         )
         .expect("spec builds");
-        assert!(spec.request.is_none(), "the host side stays bare — one confinement, in WSL");
+        assert!(
+            spec.request.is_none(),
+            "the host side stays bare — one confinement, in WSL"
+        );
         assert_eq!(spec.argv[0], "wsl.exe");
         assert!(spec.argv.contains(&"--".to_string()));
-        assert!(spec.argv.iter().any(|a| a.ends_with("bootstrap.sh")), "{:?}", spec.argv);
+        assert!(
+            spec.argv.iter().any(|a| a.ends_with("bootstrap.sh")),
+            "{:?}",
+            spec.argv
+        );
         let payload = spec
             .env_extra
             .iter()
             .find(|(k, _)| k == "PIG_WSL_PAYLOAD")
             .map(|(_, v)| v.clone())
             .expect("payload env");
-        assert!(payload.starts_with("/mnt/"), "payload path translated: {payload}");
+        assert!(
+            payload.starts_with("/mnt/"),
+            "payload path translated: {payload}"
+        );
         let host_payload = {
             let host = payload.replace("/mnt/c/", r"C:\").replace('/', r"\");
             std::path::PathBuf::from(host)
@@ -750,7 +807,10 @@ mod tests {
         for r in roots {
             assert!(r.as_str().unwrap().starts_with('/'), "translated: {r}");
         }
-        assert!(v["cwd"].as_str().unwrap().starts_with('/'), "cwd translated");
+        assert!(
+            v["cwd"].as_str().unwrap().starts_with('/'),
+            "cwd translated"
+        );
         // WSL forwards only PATH + WSLENV-listed variables into the distro:
         // everything the bootstrap and the runner need must be listed.
         let wslenv = spec
@@ -777,15 +837,19 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn non_windows_host_refuses_the_parameter() {
-        let err = build_spec(
+        // `match`, not `unwrap_err`: the Ok type is `Spec`, which carries
+        // no `Debug` (and needs none to prove the refusal).
+        let err = match build_spec(
             &Mode::WorkspaceWrite,
             "/ws",
             "echo hi",
             "/tmp/job.log",
             &state(Mode::WorkspaceWrite),
             "testjob2",
-        )
-        .unwrap_err();
+        ) {
+            Ok(_) => panic!("a non-Windows host must refuse run_in_wsl"),
+            Err(e) => e,
+        };
         assert!(err.starts_with("REFUSED"), "{err}");
         assert!(err.contains("Windows Subsystem for Linux"), "{err}");
     }

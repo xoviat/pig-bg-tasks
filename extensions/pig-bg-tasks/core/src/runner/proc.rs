@@ -133,11 +133,12 @@ pub struct Spec {
     /// host job; `None` for every other spawn (bare, WSL, non-Git-Bash
     /// shells, tests) — which then take exactly one attempt and never wait.
     pub startup: Option<StartupProbe>,
-    /// Files this job OWNS and must delete once it exits: the Windows
+    /// Files this job OWNS and must delete once it exits: the
     /// long-command payload script written by
-    /// `src/ext/bash.rs::move_payload_into_script` (the spawn runs
-    /// `bash <file>` instead of `bash -c <payload>` past the platform's
-    /// command-line ceiling). Empty for every other job. `Handle::start`
+    /// [`crate::runner::payload::move_payload_into_script`] (the spawn
+    /// runs `bash <file>` instead of `bash -c <payload>` past the
+    /// platform's command-line/argument ceiling — Windows and Linux).
+    /// Empty for every other job. `Handle::start`
     /// removes them when the spawn fails, and on success a thread waits for
     /// the terminal exit before unlinking — the file must outlive every
     /// attempt of the job (a startup-retry re-reads it) and die with it.
@@ -168,7 +169,9 @@ enum Inner {
         #[cfg(not(windows))]
         child: Arc<Mutex<Child>>,
     },
-    Mxc { proc: Arc<Mutex<MxcProcess>> },
+    Mxc {
+        proc: Arc<Mutex<MxcProcess>>,
+    },
     /// Test-only: a scripted attempt with no real process (see
     /// `testbench`). Compiled out of production builds.
     #[cfg(test)]
@@ -332,7 +335,12 @@ impl Handle {
         };
         #[cfg(not(windows))]
         let inner = Inner::Bare { child };
-        Ok(Handle { pid, killed, exit, inner })
+        Ok(Handle {
+            pid,
+            killed,
+            exit,
+            inner,
+        })
     }
 
     /// The confined spawn: one fresh `ContainerRequest` spawn per attempt,
@@ -342,7 +350,11 @@ impl Handle {
     /// first-try one, and it never engages for an unprobed spec.
     fn start_confined(spec: Spec, request: ContainerRequest) -> Result<Handle, String> {
         let log_path = spec.log_path.clone();
-        let max_attempts = spec.startup.as_ref().map(|p| p.max_attempts.max(1)).unwrap_or(1);
+        let max_attempts = spec
+            .startup
+            .as_ref()
+            .map(|p| p.max_attempts.max(1))
+            .unwrap_or(1);
         let mut attempt: u32 = 0;
 
         loop {
@@ -360,7 +372,11 @@ impl Handle {
             // No observable stderr → no handshake is possible. Never wait
             // for a marker that cannot arrive (the startup timeout would
             // kill a healthy job): fall back to one plain attempt.
-            let probe = if started.stderr.is_some() { probe } else { None };
+            let probe = if started.stderr.is_some() {
+                probe
+            } else {
+                None
+            };
             // Fresh final log for THIS attempt, then the pumps (two
             // O_APPEND handles so concurrent streams cannot tear).
             let _ = File::create(&log_path);
@@ -482,7 +498,12 @@ struct Started {
 impl Started {
     /// Accept this attempt as the job's handle.
     fn into_handle(self) -> Handle {
-        Handle { pid: self.pid, killed: self.killed, exit: self.exit, inner: self.inner }
+        Handle {
+            pid: self.pid,
+            killed: self.killed,
+            exit: self.exit,
+            inner: self.inner,
+        }
     }
 
     /// Stop this attempt's tree (startup-timeout path).
@@ -521,7 +542,14 @@ fn spawn_attempt(request: &ContainerRequest) -> Result<Started, String> {
     let exit = Arc::new(ExitState::new());
     let proc = Arc::new(Mutex::new(proc));
     spawn_watcher(WatchKind::Mxc(proc.clone()), killed.clone(), exit.clone());
-    Ok(Started { pid, stdout, stderr, killed, exit, inner: Inner::Mxc { proc } })
+    Ok(Started {
+        pid,
+        stdout,
+        stderr,
+        killed,
+        exit,
+        inner: Inner::Mxc { proc },
+    })
 }
 
 /// Start an attempt's two output pumps. stderr carries the probe when the
@@ -653,11 +681,19 @@ fn spawn_watcher(kind: WatchKind, killed: Arc<AtomicBool>, exit: Arc<ExitState>)
         match poll {
             Poll::Running => std::thread::sleep(Duration::from_millis(POLL_MS)),
             Poll::Exited(code) => {
-                exit.set(Exit { code, killed: killed.load(Ordering::SeqCst), err: None });
+                exit.set(Exit {
+                    code,
+                    killed: killed.load(Ordering::SeqCst),
+                    err: None,
+                });
                 return;
             }
             Poll::Err(e) => {
-                exit.set(Exit { code: -1, killed: killed.load(Ordering::SeqCst), err: Some(e) });
+                exit.set(Exit {
+                    code: -1,
+                    killed: killed.load(Ordering::SeqCst),
+                    err: Some(e),
+                });
                 return;
             }
         }
@@ -674,7 +710,11 @@ fn ensure_dir(log_path: &str) -> Result<(), String> {
 }
 
 fn open_append(path: &str) -> Result<File, String> {
-    OpenOptions::new().create(true).append(true).open(path).map_err(|e| format!("proc: open log append: {e}"))
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| format!("proc: open log append: {e}"))
 }
 
 fn pump(stream: &mut dyn Read, mut file: File) {
@@ -723,7 +763,12 @@ struct Scrubber {
 
 impl Scrubber {
     fn new(marker: Vec<u8>, ready: Arc<AtomicBool>) -> Self {
-        Self { marker, pending: Vec::new(), found: false, ready }
+        Self {
+            marker,
+            pending: Vec::new(),
+            found: false,
+            ready,
+        }
     }
 
     /// Consume `input`; append to `out` every byte that is safe to write
@@ -781,7 +826,10 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// out (and from truncating the bytes around it).
 fn partial_suffix_len(buf: &[u8], marker: &[u8]) -> usize {
     let max = buf.len().min(marker.len().saturating_sub(1));
-    (0..=max).rev().find(|&k| buf.ends_with(&marker[..k])).unwrap_or(0)
+    (0..=max)
+        .rev()
+        .find(|&k| buf.ends_with(&marker[..k]))
+        .unwrap_or(0)
 }
 
 /// Put the child (by pid) in a `KILL_ON_JOB_CLOSE` job; `None` when the
@@ -792,8 +840,8 @@ unsafe fn attach_pid(pid: u32) -> Option<windows::Win32::Foundation::HANDLE> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
     if pid == 0 {
@@ -830,7 +878,9 @@ unsafe fn attach_pid(pid: u32) -> Option<windows::Win32::Foundation::HANDLE> {
 }
 
 #[cfg(windows)]
-unsafe fn open_process_for_terminate(pid: u32) -> Result<windows::Win32::Foundation::HANDLE, String> {
+unsafe fn open_process_for_terminate(
+    pid: u32,
+) -> Result<windows::Win32::Foundation::HANDLE, String> {
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
     OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid).map_err(|e| e.to_string())
 }
@@ -869,7 +919,10 @@ pub(crate) mod testbench {
         /// Dies immediately with `0xC0000142` and no output — the pre-marker
         /// failure this whole feature exists for.
         pub(crate) fn failed() -> Self {
-            Self { exit: Some((DLL_INIT_FAILED, Duration::ZERO)), ..Default::default() }
+            Self {
+                exit: Some((DLL_INIT_FAILED, Duration::ZERO)),
+                ..Default::default()
+            }
         }
 
         /// Runs until killed (no terminal exit of its own).
@@ -894,7 +947,9 @@ pub(crate) mod testbench {
     /// Git Bash test) must not run while a script is installed — it would
     /// consume a scripted attempt instead of spawning.
     pub(crate) fn serialize() -> ScriptGuard {
-        ScriptGuard { _ser: SER.lock().unwrap_or_else(|e| e.into_inner()) }
+        ScriptGuard {
+            _ser: SER.lock().unwrap_or_else(|e| e.into_inner()),
+        }
     }
 
     pub(crate) struct ScriptGuard {
@@ -941,7 +996,11 @@ pub(crate) mod testbench {
                 if !delay.is_zero() {
                     std::thread::sleep(delay);
                 }
-                e.set(Exit { code, killed: k.load(Ordering::SeqCst), err: None });
+                e.set(Exit {
+                    code,
+                    killed: k.load(Ordering::SeqCst),
+                    err: None,
+                });
             });
         }
         let stdout: Box<dyn Read + Send> = Box::new(Delayed::new(a.stdout, Duration::ZERO));
@@ -1004,7 +1063,10 @@ mod tests {
 
     #[test]
     fn empty_argv_rejected() {
-        let err = match Handle::start(bare_spec(&[], std::path::Path::new("C:\\temp\\nope\\x.log"))) {
+        let err = match Handle::start(bare_spec(
+            &[],
+            std::path::Path::new("C:\\temp\\nope\\x.log"),
+        )) {
             Err(e) => e,
             Ok(_) => panic!("empty argv must be rejected"),
         };
@@ -1059,7 +1121,10 @@ mod tests {
         while payload.exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(!payload.exists(), "the payload script must be gone with the job");
+        assert!(
+            !payload.exists(),
+            "the payload script must be gone with the job"
+        );
 
         // A spawn that never started will never publish an exit: its files
         // are removed on the error path instead (empty argv here).
@@ -1076,7 +1141,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn log_dir_created() {
-        let log = std::env::temp_dir().join("pi-proc-nested").join("deep").join("x.log");
+        let log = std::env::temp_dir()
+            .join("pi-proc-nested")
+            .join("deep")
+            .join("x.log");
         let h = Handle::start(bare_spec(&["cmd.exe", "/c", "echo nested"], &log)).expect("spawn");
         let _ = h.wait();
         assert!(log.is_file());
@@ -1157,8 +1225,11 @@ mod tests {
         let _lock = PING_MU.lock().unwrap_or_else(|e| e.into_inner());
         let baseline = count_named("PING.EXE");
         let log = std::env::temp_dir().join("pi-proc-kill.log");
-        let h = Handle::start(bare_spec(&["cmd.exe", "/c", "ping -n 30 127.0.0.1 > nul"], &log))
-            .expect("spawn");
+        let h = Handle::start(bare_spec(
+            &["cmd.exe", "/c", "ping -n 30 127.0.0.1 > nul"],
+            &log,
+        ))
+        .expect("spawn");
         std::thread::sleep(Duration::from_millis(1200));
         let mid = count_named("PING.EXE");
         assert!(
@@ -1211,7 +1282,10 @@ mod tests {
 
     #[cfg(windows)]
     fn count_named(name: &str) -> usize {
-        tasklist_raw(name).to_lowercase().matches(&name.to_lowercase()).count()
+        tasklist_raw(name)
+            .to_lowercase()
+            .matches(&name.to_lowercase())
+            .count()
     }
 
     // ---- startup handshake + bounded retry -----------------------------
@@ -1269,8 +1343,14 @@ mod tests {
         assert!(!retryable(&Exit::code(0), false, 1, 3));
         assert!(!retryable(&Exit::code(1), false, 1, 3));
         assert!(!retryable(&Exit::code(-1), false, 1, 3));
-        assert!(!retryable(&Exit::killed(DLL_INIT_FAILED), false, 1, 3), "explicit kill");
-        assert!(!retryable(&Exit::errored("spawn broke"), false, 1, 3), "Err results");
+        assert!(
+            !retryable(&Exit::killed(DLL_INIT_FAILED), false, 1, 3),
+            "explicit kill"
+        );
+        assert!(
+            !retryable(&Exit::errored("spawn broke"), false, 1, 3),
+            "Err results"
+        );
     }
 
     /// Feed `input` one byte at a time (every possible chunk boundary) and
@@ -1292,7 +1372,11 @@ mod tests {
         let input = b"head\x1ePIG_BASH_READY:bg-42-deadbeef\x1e\nbody line\ntail";
         let (out, ready) = scrub_bytewise(&m, input);
         assert!(ready, "the marker must publish readiness");
-        assert_eq!(out, b"headbody line\ntail", "only the marker is removed: {:?}", out);
+        assert_eq!(
+            out, b"headbody line\ntail",
+            "only the marker is removed: {:?}",
+            out
+        );
     }
 
     #[test]
@@ -1325,12 +1409,23 @@ mod tests {
         let mut s = Scrubber::new(m.clone(), ready.clone());
         let mut out = Vec::new();
         s.feed(&input, &mut out);
-        assert_eq!(out, b"noise ", "only the non-marker bytes stream: {:?}", out);
-        assert!(!ready.load(Ordering::SeqCst), "incomplete marker is not readiness");
+        assert_eq!(
+            out, b"noise ",
+            "only the non-marker bytes stream: {:?}",
+            out
+        );
+        assert!(
+            !ready.load(Ordering::SeqCst),
+            "incomplete marker is not readiness"
+        );
         // the rest arrives: now the marker completes and is removed
         s.feed(&m[cut..], &mut out);
         assert!(ready.load(Ordering::SeqCst));
-        assert_eq!(out, b"noise ", "the completed marker never reaches the log: {:?}", out);
+        assert_eq!(
+            out, b"noise ",
+            "the completed marker never reaches the log: {:?}",
+            out
+        );
         // and an UNFINISHED marker at EOF is real output
         s.feed(b"tail", &mut out);
         s.finish(&mut out);
@@ -1363,15 +1458,27 @@ mod tests {
         let log = dir.join("job.log");
         let h = Handle::start(probe_spec(&log, marker("bg-1"))).expect("accepted");
         let e = h.wait();
-        assert_eq!(e.code, DLL_INIT_FAILED, "the original failure after the budget: {e:?}");
+        assert_eq!(
+            e.code, DLL_INIT_FAILED,
+            "the original failure after the budget: {e:?}"
+        );
         assert!(!e.killed);
         assert_eq!(testbench::remaining(), 0, "three attempts, exactly");
         // the two failed attempts' evidence is archived, not discarded
-        assert!(dir.join("job.log.startup-failure-1.log").is_file(), "attempt 1 archived");
-        assert!(dir.join("job.log.startup-failure-2.log").is_file(), "attempt 2 archived");
+        assert!(
+            dir.join("job.log.startup-failure-1.log").is_file(),
+            "attempt 1 archived"
+        );
+        assert!(
+            dir.join("job.log.startup-failure-2.log").is_file(),
+            "attempt 2 archived"
+        );
         // and the accepted attempt's log is clean (no failed-attempt bytes)
         let body = std::fs::read_to_string(&log).unwrap_or_default();
-        assert!(body.is_empty(), "accepted attempt log must be its own: {body:?}");
+        assert!(
+            body.is_empty(),
+            "accepted attempt log must be its own: {body:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1390,8 +1497,15 @@ mod tests {
         let h = Handle::start(probe_spec(&log, marker("bg-2"))).expect("start");
         let e = h.wait();
         assert_eq!(e.code, DLL_INIT_FAILED, "{e:?}");
-        assert_eq!(testbench::remaining(), 1, "the payload ran: never a second attempt");
-        assert!(!dir.join("job.log.startup-failure-1.log").is_file(), "nothing archived");
+        assert_eq!(
+            testbench::remaining(),
+            1,
+            "the payload ran: never a second attempt"
+        );
+        assert!(
+            !dir.join("job.log.startup-failure-1.log").is_file(),
+            "nothing archived"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1417,11 +1531,18 @@ mod tests {
         let h = Handle::start(probe_spec(&log, marker("bg-3"))).expect("start");
         let e = h.wait();
         assert_eq!(e.code, DLL_INIT_FAILED, "{e:?}");
-        assert_eq!(testbench::remaining(), 1, "drained readiness wins: no re-run");
+        assert_eq!(
+            testbench::remaining(),
+            1,
+            "drained readiness wins: no re-run"
+        );
         // the queued bytes were drained into the log, marker stripped
         let body = std::fs::read_to_string(&log).unwrap_or_default();
         assert!(body.contains("early late"), "drained output: {body:?}");
-        assert!(!body.contains("PIG_BASH_READY"), "marker scrubbed: {body:?}");
+        assert!(
+            !body.contains("PIG_BASH_READY"),
+            "marker scrubbed: {body:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1439,9 +1560,17 @@ mod tests {
             Err(e) => e,
         };
         assert!(err.contains("startup handshake timed out"), "{err}");
-        assert!(started.elapsed() < Duration::from_secs(5), "bounded: {:?}", started.elapsed());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "bounded: {:?}",
+            started.elapsed()
+        );
         assert_eq!(testbench::kills(), 1, "the unhandshaken process is killed");
-        assert_eq!(testbench::remaining(), 1, "a startup timeout is never retried");
+        assert_eq!(
+            testbench::remaining(),
+            1,
+            "a startup timeout is never retried"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1449,12 +1578,18 @@ mod tests {
     fn an_unobservable_stderr_disarms_the_probe() {
         // No stderr pipe → no handshake is possible; waiting for a marker
         // that cannot arrive would kill a healthy job at the timeout.
-        let _g = testbench::install(vec![testbench::Attempt { omit_stderr: true, ..Default::default() }]);
+        let _g = testbench::install(vec![testbench::Attempt {
+            omit_stderr: true,
+            ..Default::default()
+        }]);
         let dir = log_dir("pi-proc-retry-nostderr");
         let log = dir.join("job.log");
         let started = Instant::now();
         let h = Handle::start(probe_spec(&log, marker("bg-5"))).expect("start");
-        assert!(started.elapsed() < Duration::from_millis(500), "no wait without a probe");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "no wait without a probe"
+        );
         assert_eq!(testbench::kills(), 0, "never killed for a missing marker");
         h.kill();
         let _ = std::fs::remove_dir_all(&dir);
@@ -1471,7 +1606,10 @@ mod tests {
         spec.startup = None;
         let started = Instant::now();
         let h = Handle::start(spec).expect("start");
-        assert!(started.elapsed() < Duration::from_millis(500), "unprobed returns at once");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "unprobed returns at once"
+        );
         assert_eq!(testbench::kills(), 0);
         h.kill();
         let _ = std::fs::remove_dir_all(&dir);
@@ -1495,11 +1633,20 @@ mod tests {
         let e = h.wait();
         assert_eq!(e.code, 0, "recovered: {e:?}");
         assert_eq!(testbench::remaining(), 0, "two failures, then the success");
-        assert!(dir.join("job.log.startup-failure-1.log").is_file(), "attempt 1 archived");
-        assert!(dir.join("job.log.startup-failure-2.log").is_file(), "attempt 2 archived");
+        assert!(
+            dir.join("job.log.startup-failure-1.log").is_file(),
+            "attempt 1 archived"
+        );
+        assert!(
+            dir.join("job.log.startup-failure-2.log").is_file(),
+            "attempt 2 archived"
+        );
         // the accepted attempt's log holds ONLY its own output
         let body = std::fs::read_to_string(&log).unwrap_or_default();
-        assert_eq!(body, "RECOVERED\n", "no failed-attempt bytes leak forward: {body:?}");
+        assert_eq!(
+            body, "RECOVERED\n",
+            "no failed-attempt bytes leak forward: {body:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1532,9 +1679,8 @@ mod tests {
         let cwd = dir.to_string_lossy().into_owned();
         let log = dir.join("job.log");
         let tok = format!("e2e-{}", std::process::id());
-        let payload = format!(
-            "printf '\\036PIG_BASH_READY:{tok}\\036\\n' >&2 || exit 96; echo E2E_OK"
-        );
+        let payload =
+            format!("printf '\\036PIG_BASH_READY:{tok}\\036\\n' >&2 || exit 96; echo E2E_OK");
         let argv = vec![shell, "-c".into(), payload];
         let roots = vec![cwd.clone()];
         let req = request::build_request(&argv, &cwd, &[], &roots);
@@ -1567,7 +1713,10 @@ mod tests {
         );
         let body = std::fs::read_to_string(&log).unwrap_or_default();
         assert!(body.contains("E2E_OK"), "{body:?}");
-        assert!(!body.contains("PIG_BASH_READY"), "the marker never reaches the log: {body:?}");
+        assert!(
+            !body.contains("PIG_BASH_READY"),
+            "the marker never reaches the log: {body:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1582,7 +1731,10 @@ mod tests {
             eprintln!("SKIP: Git Bash not available on this host");
             return;
         };
-        for mode in [crate::policy::Mode::Readonly, crate::policy::Mode::WorkspaceWrite] {
+        for mode in [
+            crate::policy::Mode::Readonly,
+            crate::policy::Mode::WorkspaceWrite,
+        ] {
             let dir = log_dir(&format!("pi-proc-once-{}", mode.as_str()));
             let cwd = dir.to_string_lossy().into_owned();
             let log = dir.join("job.log");
@@ -1620,7 +1772,10 @@ mod tests {
                 1,
                 "{mode:?}: the payload ran exactly once: {body:?}"
             );
-            assert!(!body.contains("PIG_BASH_READY"), "{mode:?}: marker scrubbed: {body:?}");
+            assert!(
+                !body.contains("PIG_BASH_READY"),
+                "{mode:?}: marker scrubbed: {body:?}"
+            );
             // An archive exists only when an attempt died BEFORE the marker
             // — the documented, safe retry (the transient MSYS
             // `0xC0000142` this test runs on real Git Bash can hit). What
@@ -1694,8 +1849,15 @@ mod tests {
             "every byte of both streams reaches the log"
         );
         let m = marker(&tok);
-        assert!(!body.windows(m.len()).any(|w| w == m), "the marker never reaches the log");
-        assert!(started.elapsed() < Duration::from_secs(30), "no pipe deadlock: {:?}", started.elapsed());
+        assert!(
+            !body.windows(m.len()).any(|w| w == m),
+            "the marker never reaches the log"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "no pipe deadlock: {:?}",
+            started.elapsed()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

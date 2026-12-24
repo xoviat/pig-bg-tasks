@@ -5,8 +5,8 @@ use std::sync::OnceLock;
 
 use crate::bg::registry::Registry;
 use crate::escalate::{Decision, DenialReasonPrompt, Request, Ui};
+use crate::policy::{config, permission, resolve_effective_mode, Mode};
 use pig_sdk::Context;
-use crate::policy::{Mode, config, permission, resolve_effective_mode};
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -82,7 +82,11 @@ pub fn resolve_call(
 
     let effective = resolve_effective_mode(permission::get(), cfg.mode);
     if !req_present {
-        return Ok(ResolvedCall { mode: effective, escalated: false, ignored_escalation: false });
+        return Ok(ResolvedCall {
+            mode: effective,
+            escalated: false,
+            ignored_escalation: false,
+        });
     }
 
     // Denial-first hard gate: a strictly wider request needs an unconsumed
@@ -107,7 +111,11 @@ pub fn resolve_call(
         summary: summary.to_string(),
     };
     let mode = crate::escalate::approve(&req, &ui_for(ctx, &req))?;
-    Ok(ResolvedCall { mode, escalated: mode != effective, ignored_escalation: false })
+    Ok(ResolvedCall {
+        mode,
+        escalated: mode != effective,
+        ignored_escalation: false,
+    })
 }
 
 /// The approval channel for one call, in priority order:
@@ -156,11 +164,7 @@ fn relay_ui(ctx: &Context, parent: &str, req: &Request) -> Ui {
                 ask.title = title.to_string();
                 match crate::link::client::ask(&parent, &ask) {
                     Ok(out) => Ok(verdict_decision(&out)),
-                    Err(e) => Err(crate::link::channel_unreachable(
-                        &ask.mode,
-                        &parent,
-                        &e,
-                    )),
+                    Err(e) => Err(crate::link::channel_unreachable(&ask.mode, &parent, &e)),
                 }
             },
         ),
@@ -206,9 +210,11 @@ fn truncate_runes(s: &str, n: usize) -> String {
 fn dialog_ui(ctx: Context) -> Ui {
     Ui {
         has_ui: ctx.has_ui(),
-        ask: Box::new(move |title: &str, _options: &[&str], _prompt: Option<&DenialReasonPrompt>| {
-            dialog_decide(&ctx, title)
-        }),
+        ask: Box::new(
+            move |title: &str, _options: &[&str], _prompt: Option<&DenialReasonPrompt>| {
+                dialog_decide(&ctx, title)
+            },
+        ),
     }
 }
 
@@ -235,10 +241,18 @@ pub fn dialog_decide(ctx: &Context, title: &str) -> Result<Decision, String> {
                 return Ok(Decision { choice, reason });
             }
             // reason-input trouble never changes the denial semantics
-            _ => return Ok(Decision { choice, reason: String::new() }),
+            _ => {
+                return Ok(Decision {
+                    choice,
+                    reason: String::new(),
+                })
+            }
         }
     }
-    Ok(Decision { choice, reason: String::new() })
+    Ok(Decision {
+        choice,
+        reason: String::new(),
+    })
 }
 
 /// Drop placeholder STRINGS ("null" / blank) from the escalation fields

@@ -6,10 +6,10 @@
 //! convergence is synchronous now, so the message reports the *converged*
 //! epoch truthfully. Everything else keeps the reference wording.
 
-use crate::bg::{Registry, ui};
-use pig_sdk::{AutocompleteItem, CommandResult, Context};
+use crate::bg::{ui, Registry};
 use crate::policy::Mode;
 use crate::runner::converge::Engine;
+use pig_sdk::{AutocompleteItem, CommandResult, Context};
 
 use crate::ext::{port::port_for, resolve::config_for};
 
@@ -49,7 +49,10 @@ pub fn sandbox_handler(ctx: &Context, args: &str) -> CommandResult {
     }
     if !crate::policy::is_mode(arg) {
         ctx.notify(
-            &format!("sandbox: unknown mode \"{arg}\". Available: {}", join_modes()),
+            &format!(
+                "sandbox: unknown mode \"{arg}\". Available: {}",
+                join_modes()
+            ),
             "error",
         );
         return CommandResult::Ok;
@@ -78,14 +81,15 @@ pub fn sandbox_handler(ctx: &Context, args: &str) -> CommandResult {
     // this reads the fan-out set (0 = no link, or no child ever asked).
     let kids = crate::link::server::children().len();
     let propagated = if kids > 0 {
-        format!("; pushed to {kids} child session{}", if kids == 1 { "" } else { "s" })
+        format!(
+            "; pushed to {kids} child session{}",
+            if kids == 1 { "" } else { "s" }
+        )
     } else {
         String::new()
     };
     let capped = if mode != requested {
-        format!(
-            " (requested {arg} but this child mirrors parent session policy, capped at {mode})"
-        )
+        format!(" (requested {arg} but this child mirrors parent session policy, capped at {mode})")
     } else {
         String::new()
     };
@@ -102,7 +106,8 @@ pub fn sandbox_handler(ctx: &Context, args: &str) -> CommandResult {
 /// env, epoch/convergence, extras, shell. Read-only: shared state only.
 pub fn sandbox_status(ctx: &Context) -> String {
     let cfg = config_for(ctx);
-    let effective = crate::policy::resolve_effective_mode(crate::policy::permission::get(), cfg.mode);
+    let effective =
+        crate::policy::resolve_effective_mode(crate::policy::permission::get(), cfg.mode);
     let source = if crate::policy::permission::get().is_some() {
         "/sandbox override"
     } else {

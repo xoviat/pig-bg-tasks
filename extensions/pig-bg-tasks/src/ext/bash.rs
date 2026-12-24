@@ -8,16 +8,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::bg::registry::{ForegroundSlot, Registry};
+use crate::bg::registry::{ForegroundSlot, JobSlot, Registry};
 use crate::bg::{lifecycle, output, ui, BackgroundReason, Handle as _};
-use pig_sdk::{Context, ToolDefinition, ToolResult};
 use crate::policy::{config::Config, Mode};
 use crate::runner::converge::{Engine, State as ConvergeState};
 use crate::runner::proc::{self, Spec};
-use crate::runner::{ErrUnavailable, request, select, shell};
-use serde_json::{Value, json};
+use crate::runner::{payload, request, select, shell, ErrUnavailable};
+use pig_sdk::{Context, ToolDefinition, ToolResult};
+use serde_json::{json, Value};
 
-use crate::ext::resolve::{config_for, escalation_notes, install_notifier, resolve_call, strip_escalation_placeholders, ResolvedCall};
+use crate::ext::resolve::{
+    config_for, escalation_notes, install_notifier, resolve_call, strip_escalation_placeholders,
+    ResolvedCall,
+};
 
 pub const NO_WAIT_HINT: &str = "next_step: You will be automatically notified when it completes — do NOT wait, poll, or call bg_output to wait on it; continue with your current work.";
 
@@ -92,7 +95,11 @@ pub fn bash_definition() -> ToolDefinition {
 
 /// The composed execute path.
 fn bash_execute(ctx: &Context, params: Value) -> ToolResult {
-    let command = params.get("command").and_then(Value::as_str).unwrap_or("").to_string();
+    let command = params
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     if lifecycle::is_blank_command(&command) {
         return ToolResult::Error("Command is empty.".to_string());
     }
@@ -102,14 +109,35 @@ fn bash_execute(ctx: &Context, params: Value) -> ToolResult {
     }
     let reg = Registry::shared();
     let port = install_notifier(ctx);
-    if let Err(e) = lifecycle::assert_job_slot(reg) {
-        return ToolResult::Error(e);
-    }
+    // ONE registry critical section takes the cap slot (the old
+    // check-then-act let two concurrent calls both pass a stale check and
+    // spawn past the cap). Foreground AND background both count, and the
+    // guard rolls the slot back on every path below that refuses or
+    // fails; registration consumes it atomically with the spawn's job.
+    let slot = match reg.reserve_job_slot() {
+        Ok(slot) => slot,
+        Err(e) => {
+            crate::bg::dbg::trace(json!({
+                "phase": "refused", "reason": "concurrency_cap", "cwd": cwd
+            }));
+            return ToolResult::Error(e);
+        }
+    };
     let cfg = config_for(ctx);
 
-    let run_bg = params.get("run_in_background").and_then(Value::as_bool).unwrap_or(false);
-    let wsl = params.get("run_in_wsl").and_then(Value::as_bool).unwrap_or(false);
-    let desc = params.get("description").and_then(Value::as_str).unwrap_or("").to_string();
+    let run_bg = params
+        .get("run_in_background")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let wsl = params
+        .get("run_in_wsl")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let desc = params
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let timeout_ms = params
         .get("timeout")
         .and_then(Value::as_f64)
@@ -143,7 +171,9 @@ fn bash_execute(ctx: &Context, params: Value) -> ToolResult {
     };
 
     let id = reg.new_job_id();
-    let log_path = crate::bg::registry::log_path_for(&id).to_string_lossy().into_owned();
+    let log_path = crate::bg::registry::log_path_for(&id)
+        .to_string_lossy()
+        .into_owned();
     let session_id = ctx.get_session_id().unwrap_or_default(); // ledger writes at classify time
 
     // Bind to the newest epoch and converge synchronously — the wait is part
@@ -201,15 +231,25 @@ fn bash_execute(ctx: &Context, params: Value) -> ToolResult {
         let h = match proc::Handle::start(spec) {
             Ok(h) => h,
             Err(e) => {
-                crate::bg::dbg::trace(json!({"phase": "start_error", "id": id, "bg": true, "err": e}));
+                crate::bg::dbg::trace(
+                    json!({"phase": "start_error", "id": id, "bg": true, "err": e}),
+                );
                 return ToolResult::Error(format!(
                     "failed to start background command: {e}{}",
                     start_hint(wsl)
                 ));
             }
         };
-        let job =
-            reg.new_running_job(&id, &command, Some(Arc::new(h)), &log_path, &tcid, &desc, true);
+        let job = reg.new_running_job_reserved(
+            slot,
+            &id,
+            &command,
+            Some(Arc::new(h)),
+            &log_path,
+            &tcid,
+            &desc,
+            true,
+        );
         lifecycle::start_background_job(reg, &job, true);
         let text = format!(
             "Command running in background with ID: {id}. Output is being written to: {log_path}\n{NO_WAIT_HINT}"
@@ -218,7 +258,19 @@ fn bash_execute(ctx: &Context, params: Value) -> ToolResult {
     }
 
     run_foreground(
-        ctx, reg, &port, spec, rc, id, command, log_path, timeout_ms, &cfg, &session_id, &tcid,
+        ctx,
+        reg,
+        &port,
+        slot,
+        spec,
+        rc,
+        id,
+        command,
+        log_path,
+        timeout_ms,
+        &cfg,
+        &session_id,
+        &tcid,
         wsl,
     )
 }
@@ -306,13 +358,17 @@ fn build_spec(
     if !crate::policy::is_confined(*mode) {
         // danger-full-access: bare (explicit escape hatch) — but a bare
         // Windows spawn still builds its own CreateProcess line from argv,
-        // so the command-line ceiling applies to it exactly as it does to a
+        // and a bare LINUX spawn passes `bash -c <payload>` as one execve
+        // argument, so both ceilings apply to it exactly as they do to a
         // confined one.
-        move_payload_into_script(&mut spec, job_id)?;
+        payload::move_payload_into_script(&mut spec, job_id)?;
         return Ok(spec);
     }
     if select(0).kind == crate::runner::Kind::Unavailable {
-        return Err(ErrUnavailable { detail: String::new() }.to_string());
+        return Err(ErrUnavailable {
+            detail: String::new(),
+        }
+        .to_string());
     }
 
     // Pre-start handshake + bounded retry for a Windows Git Bash job — the
@@ -341,109 +397,23 @@ fn build_spec(
     }
 
     // The payload is final now (handshake prefix included): past the
-    // Windows command-line ceiling it moves into a script file, and the
-    // request below is built from the rewritten `[shell, <file>]` argv.
-    move_payload_into_script(&mut spec, job_id)?;
+    // platform's command-line/argument ceiling it moves into a script
+    // file, and the request below is built from the rewritten
+    // `[shell, <file>]` argv.
+    payload::move_payload_into_script(&mut spec, job_id)?;
 
     let roots = crate::policy::writable_roots(*mode, &converged.workspace, &converged.extras);
-    spec.request = Some(request::build_request(&spec.argv, cwd, &spec.env_extra, &roots));
+    let mut req = request::build_request(&spec.argv, cwd, &spec.env_extra, &roots);
+    // A confined job must be able to READ its own payload script. On
+    // Windows/macOS the broad system root already covers it; on Linux the
+    // broad-read list deliberately excludes `/tmp`, so the file gets an
+    // explicit read-only grant (unless a write root already covers it —
+    // `grant_script_read` checks both).
+    if let Some(script) = spec.cleanup.first() {
+        payload::grant_script_read(&mut req, script);
+    }
+    spec.request = Some(req);
     Ok(spec)
-}
-
-/// Where an over-long payload lives for the duration of its job: the
-/// extension's own log dir, in a `scripts` subdirectory — a sibling of the
-/// job logs, inside the sandbox grant, so a confined child can read it.
-fn script_dir() -> std::path::PathBuf {
-    crate::bg::registry::log_dir().join("scripts")
-}
-
-/// Job id → file-name stem: alphanumerics plus `-`, `_`, `.`, everything
-/// else an `_`, and a stem that is all dots (or empty) collapses to
-/// `payload` — a job id must never steer the script out of [`script_dir`].
-fn script_stem(job_id: &str) -> String {
-    let mut out = String::with_capacity(job_id.len());
-    for c in job_id.chars() {
-        out.push(if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-            c
-        } else {
-            '_'
-        });
-    }
-    if out.trim_matches('.').is_empty() {
-        "payload".to_string()
-    } else {
-        out
-    }
-}
-
-/// Windows only: when the joined command line would brush against
-/// `CreateProcessW`'s 32,767-unit ceiling ([`request::windows_cmdline_over_limit`]),
-/// move the payload into a script file and run `bash <file>` instead of
-/// `bash -c <payload>` — only the payload is over-long, so the file route
-/// costs one short argument. Applied to BOTH spawn shapes (the bare backend
-/// builds its own CreateProcess line from argv), and AFTER the startup
-/// handshake has instrumented the payload, so the file carries exactly the
-/// bytes `-c` would have carried: the marker prefix, the `|| exit 96` guard
-/// and the payload's line numbering are unchanged.
-///
-/// Written fail-closed (a write error REFUSES the command, nothing spawns)
-/// and registered on `spec.cleanup`: `proc::Handle::start` removes it when
-/// the spawn fails, and an exit-waiting thread removes it when the job ends
-/// (it must outlive every startup-retry attempt of that job). Divergence
-/// from `-c`: `$0` is the script path, not `bash`.
-fn move_payload_into_script(spec: &mut Spec, job_id: &str) -> Result<(), String> {
-    if !cfg!(windows) {
-        return Ok(()); // the ceiling is a Windows CreateProcess rule
-    }
-    if spec.argv.len() != 3 || spec.argv[1] != "-c" {
-        return Ok(()); // not a `-c` payload — nothing to move (defensive)
-    }
-    if !request::windows_cmdline_over_limit(&spec.argv) {
-        return Ok(()); // the line fits: keep `bash -c <payload>` untouched
-    }
-    let dir = script_dir();
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("long command: cannot create {}: {e}", dir.display()))?;
-    sweep_stale_scripts(&dir);
-    let path = dir.join(format!("{}.sh", script_stem(job_id)));
-    std::fs::write(&path, spec.argv[2].as_bytes())
-        .map_err(|e| format!("long command: cannot write {}: {e}", path.display()))?;
-    let shell = spec.argv[0].clone();
-    // Forward slashes: Git Bash's POSIX layer and a native Windows parser
-    // both open `C:/…`, so no MSYS argv path conversion is depended on.
-    let shown = path.to_string_lossy().replace('\\', "/");
-    spec.argv = vec![shell, shown];
-    spec.cleanup.push(path);
-    crate::bg::dbg::trace(json!({
-        "phase": "payload_to_script", "script": spec.argv[1],
-        "line_units": request::command_line(&spec.argv).encode_utf16().count()
-    }));
-    Ok(())
-}
-
-/// Best-effort removal of payload scripts whose job never got to consume
-/// them (the extension died before its exit hook could run). Same window as
-/// stale logs.
-fn sweep_stale_scripts(dir: &std::path::Path) {
-    use crate::bg::STALE_LOG_MAX_AGE_SECS;
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    let now = std::time::SystemTime::now();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("sh") {
-            continue;
-        }
-        let old = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| now.duration_since(t).ok())
-            .map(|d| d.as_secs() >= STALE_LOG_MAX_AGE_SECS)
-            .unwrap_or(false);
-        if old {
-            let _ = std::fs::remove_file(&path);
-        }
-    }
 }
 
 /// Is this the shell the MSYS `0xC0000142` startup retry exists for? A
@@ -502,11 +472,13 @@ fn startup_token(job_id: &str) -> String {
     };
     let mut id = String::with_capacity(job_id.len());
     for c in job_id.chars() {
-        id.push(if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-            c
-        } else {
-            '_'
-        });
+        id.push(
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            },
+        );
     }
     format!("{id}-{rand:016x}")
 }
@@ -516,6 +488,7 @@ fn run_foreground(
     ctx: &Context,
     reg: &Registry,
     port: &Arc<dyn crate::bg::SdkPort>,
+    slot: JobSlot,
     spec: Spec,
     rc: ResolvedCall,
     id: String,
@@ -530,12 +503,17 @@ fn run_foreground(
     let h = match proc::Handle::start(spec) {
         Ok(h) => h,
         Err(e) => {
+            // the spawn never started: dropping `slot` rolls the cap
+            // reservation back (every error path does)
             crate::bg::dbg::trace(json!({"phase": "start_error", "id": id, "bg": false, "err": e}));
             return ToolResult::Error(format!("failed to start command: {e}{}", start_hint(wsl)));
         }
     };
     let handle: Arc<proc::Handle> = Arc::new(h);
-    let job = reg.new_running_job(
+    // The reservation becomes the job's place in the count — atomically
+    // with the registration, so the cap never sees a gap.
+    let job = reg.new_running_job_reserved(
+        slot,
         &id,
         &command,
         Some(handle.clone() as Arc<dyn crate::bg::Handle>),
@@ -552,12 +530,15 @@ fn run_foreground(
     let slot_tx = Arc::new(Mutex::new(Some(pause_tx)));
     {
         let pending = pause_pending.clone();
-        reg.set_foreground(tcid, ForegroundSlot::new(move |r: BackgroundReason| {
-            pending.store(true, Ordering::SeqCst);
-            if let Some(tx) = slot_tx.lock().unwrap().as_ref() {
-                let _ = tx.send(r);
-            }
-        }));
+        reg.set_foreground(
+            tcid,
+            ForegroundSlot::new(move |r: BackgroundReason| {
+                pending.store(true, Ordering::SeqCst);
+                if let Some(tx) = slot_tx.lock().unwrap().as_ref() {
+                    let _ = tx.send(r);
+                }
+            }),
+        );
     }
 
     let started = Instant::now();
@@ -592,8 +573,7 @@ fn run_foreground(
                         format!("Command auto-backgrounded after {}s with ID: {id}.", timeout_ms / 1000)
                     }
                 };
-                let text =
-                    format!("{head} Output is being written to: {log_path}\n{NO_WAIT_HINT}");
+                let text = format!("{head} Output is being written to: {log_path}\n{NO_WAIT_HINT}");
                 outcome = Some(Ok(with_notes(&text, &escalation_notes(&rc))));
                 break;
             }
@@ -608,10 +588,7 @@ fn run_foreground(
         }
         // Auto-background timer (interactive sessions only — there is nobody
         // to background FOR in print/RPC mode, so the command simply runs out).
-        if interactive
-            && !pause_pending.load(Ordering::SeqCst)
-            && Instant::now() >= deadline
-        {
+        if interactive && !pause_pending.load(Ordering::SeqCst) && Instant::now() >= deadline {
             pause_pending.store(true, Ordering::SeqCst);
             let _ = timeout_tx.send(BackgroundReason::Timeout);
         }
@@ -667,8 +644,7 @@ fn finish_foreground(
     _cfg: &Config,
     wsl: bool,
 ) -> Result<String, String> {
-    let mut output =
-        output::read_bounded_tail(log_path, crate::bg::OUTPUT_PREVIEW_CHARS as i64);
+    let mut output = output::read_bounded_tail(log_path, crate::bg::OUTPUT_PREVIEW_CHARS as i64);
     let notes = escalation_notes(rc);
 
     if crate::policy::is_confined(rc.mode) && !e.killed && e.code != 0 && e.code != -1 {
@@ -751,16 +727,26 @@ mod tests {
         assert!(err.contains("REFUSED"), "{err}");
         assert!(err.contains("run_in_background=true"), "{err}");
         // at or under the cap → allowed (boundary inclusive)
-        assert!(check_foreground_timeout(false, cap_ms).is_ok(), "exactly 300s allowed");
-        assert!(check_foreground_timeout(false, 45_000).is_ok(), "default 45s allowed");
+        assert!(
+            check_foreground_timeout(false, cap_ms).is_ok(),
+            "exactly 300s allowed"
+        );
+        assert!(
+            check_foreground_timeout(false, 45_000).is_ok(),
+            "default 45s allowed"
+        );
         // background is exempt at any timeout
-        assert!(check_foreground_timeout(true, u64::MAX).is_ok(), "background exempt");
+        assert!(
+            check_foreground_timeout(true, u64::MAX).is_ok(),
+            "background exempt"
+        );
     }
 
     #[test]
     fn gh_token_injection_is_workspace_write_only() {
-        let _t =
-            crate::runner::creds::ENV_TEST_MU.lock().unwrap_or_else(|e| e.into_inner());
+        let _t = crate::runner::creds::ENV_TEST_MU
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         std::env::set_var("GH_TOKEN", "gate-test-token");
         let state = |mode: Mode| ConvergeState {
             mode,
@@ -813,21 +799,42 @@ mod tests {
     fn only_windows_git_bash_is_handshake_eligible() {
         // the Git for Windows layouts, wherever the install lives
         assert!(startup_probe_eligible(r"C:\Program Files\Git\bin\bash.exe"));
-        assert!(startup_probe_eligible(r"C:\Program Files\Git\usr\bin\bash.exe"));
-        assert!(startup_probe_eligible(r"C:\Users\x\AppData\Local\Programs\Git\bin\bash.exe"));
+        assert!(startup_probe_eligible(
+            r"C:\Program Files\Git\usr\bin\bash.exe"
+        ));
+        assert!(startup_probe_eligible(
+            r"C:\Users\x\AppData\Local\Programs\Git\bin\bash.exe"
+        ));
         assert!(startup_probe_eligible("D:/tools/Git/mingw64/bin/bash.exe"));
         // other bash implementations
-        assert!(!startup_probe_eligible(r"C:\msys64\usr\bin\bash.exe"), "MSYS2 ≠ Git Bash");
-        assert!(!startup_probe_eligible(r"C:\cygwin64\bin\bash.exe"), "Cygwin ≠ Git Bash");
-        assert!(!startup_probe_eligible(r"C:\Windows\System32\bash.exe"), "WSL alias");
-        assert!(!startup_probe_eligible(r"C:\Program Files\Git\cmd\git.exe"), "not bash");
+        assert!(
+            !startup_probe_eligible(r"C:\msys64\usr\bin\bash.exe"),
+            "MSYS2 ≠ Git Bash"
+        );
+        assert!(
+            !startup_probe_eligible(r"C:\cygwin64\bin\bash.exe"),
+            "Cygwin ≠ Git Bash"
+        );
+        assert!(
+            !startup_probe_eligible(r"C:\Windows\System32\bash.exe"),
+            "WSL alias"
+        );
+        assert!(
+            !startup_probe_eligible(r"C:\Program Files\Git\cmd\git.exe"),
+            "not bash"
+        );
         assert!(!startup_probe_eligible(r"C:\bin\brush.exe"), "not bash");
-        assert!(!startup_probe_eligible("/usr/bin/bash"), "a Unix path is never eligible");
+        assert!(
+            !startup_probe_eligible("/usr/bin/bash"),
+            "a Unix path is never eligible"
+        );
         // a `git` FILE component must not count (only a directory)
         assert!(!startup_probe_eligible(r"C:\tools\git.exe\bash.exe"));
         // and the gate itself is Windows-only, whatever the path says
         if !cfg!(windows) {
-            assert!(!startup_probe_eligible(r"C:\Program Files\Git\bin\bash.exe"));
+            assert!(!startup_probe_eligible(
+                r"C:\Program Files\Git\bin\bash.exe"
+            ));
         }
     }
 
@@ -856,13 +863,15 @@ mod tests {
         assert!(a.starts_with("bg-42-"), "{a}");
         assert_ne!(a, b, "two jobs never share a token");
         assert!(
-            a.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')),
+            a.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')),
             "shell-safe: {a}"
         );
         // an odd job id still yields a shell-safe token (single quotes only)
         let odd = startup_token("job id/with'quote");
         assert!(
-            odd.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')),
+            odd.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')),
             "{odd}"
         );
         assert!(odd.starts_with("job_id_with_quote-"), "{odd}");
@@ -901,15 +910,24 @@ mod tests {
         )
         .expect("spec builds");
 
-        let probe = spec.startup.as_ref().expect("Git Bash job must carry the probe");
-        assert_eq!(probe.max_attempts, STARTUP_MAX_ATTEMPTS, "initial attempt + two retries");
+        let probe = spec
+            .startup
+            .as_ref()
+            .expect("Git Bash job must carry the probe");
+        assert_eq!(
+            probe.max_attempts, STARTUP_MAX_ATTEMPTS,
+            "initial attempt + two retries"
+        );
 
         let payload = &spec.argv[2];
         assert!(
             payload.starts_with("printf '\\036PIG_BASH_READY:"),
             "builtin handshake prefix: {payload}"
         );
-        assert!(payload.ends_with("; echo hi"), "payload preserved: {payload}");
+        assert!(
+            payload.ends_with("; echo hi"),
+            "payload preserved: {payload}"
+        );
         assert!(spec.cleanup.is_empty(), "a payload that fits owns no file");
 
         // the probe's marker is exactly the bytes the payload will emit
@@ -923,13 +941,19 @@ mod tests {
 
         // the request (what actually spawns) carries the instrumented argv
         let req = spec.request.expect("confined request");
-        assert!(req.command.contains("PIG_BASH_READY"), "request built after instrumentation: {}", req.command);
+        assert!(
+            req.command.contains("PIG_BASH_READY"),
+            "request built after instrumentation: {}",
+            req.command
+        );
         assert!(req.command.contains("echo hi"), "payload intact");
 
         // pre-marker startup hooks are suppressed for this job
         for hook in ["BASH_ENV", "ENV"] {
             assert!(
-                spec.env_extra.iter().any(|(k, v)| k == hook && v.is_empty()),
+                spec.env_extra
+                    .iter()
+                    .any(|(k, v)| k == hook && v.is_empty()),
                 "{hook} must be suppressed: {:?}",
                 spec.env_extra
             );
@@ -966,20 +990,6 @@ mod tests {
         );
     }
 
-    /// A job id can never steer its payload script out of [`script_dir`]:
-    /// separators become `_`, and an all-dots (or empty) stem collapses.
-    #[test]
-    fn script_names_never_escape_the_scripts_dir() {
-        assert_eq!(script_stem("bg-42"), "bg-42");
-        assert_eq!(script_stem("../long job/bare"), ".._long_job_bare");
-        assert_eq!(script_stem("a\\b/c"), "a_b_c");
-        assert_eq!(script_stem(".."), "payload");
-        assert_eq!(script_stem("..."), "payload");
-        assert_eq!(script_stem(""), "payload");
-        assert!(!script_stem("../../etc/passwd").contains('/'), "no separators survive");
-        assert!(!script_stem("..").contains(".."), "no dot-dot survives");
-    }
-
     /// Past the Windows command-line ceiling the payload moves into a
     /// script file and the spawn becomes `bash <file>` — for BOTH spawn
     /// shapes. The file carries exactly the bytes `-c` would have run (the
@@ -1012,7 +1022,12 @@ mod tests {
             "../long job/bare",
         )
         .expect("spec builds");
-        assert_eq!(bare.argv.len(), 2, "the payload left the command line: {:?}", bare.argv);
+        assert_eq!(
+            bare.argv.len(),
+            2,
+            "the payload left the command line: {:?}",
+            bare.argv
+        );
         assert!(bare.request.is_none(), "a bare job still takes no request");
         assert_eq!(bare.cleanup.len(), 1, "exactly one owned file");
         let path = bare.cleanup[0].clone();
@@ -1021,14 +1036,21 @@ mod tests {
             path.to_string_lossy().replace('\\', "/"),
             "argv points at the script, in the form bash opens"
         );
-        assert!(path.starts_with(script_dir()), "inside the scripts dir: {}", path.display());
+        assert!(
+            path.starts_with(payload::script_dir()),
+            "inside the scripts dir: {}",
+            path.display()
+        );
         assert_eq!(
             path.file_name().unwrap().to_string_lossy(),
             ".._long_job_bare.sh",
             "the job id only ever becomes a file name"
         );
         let body = std::fs::read_to_string(&path).expect("payload script readable");
-        assert_eq!(body, huge, "the file carries exactly what -c would have run");
+        assert_eq!(
+            body, huge,
+            "the file carries exactly what -c would have run"
+        );
         let _ = std::fs::remove_file(&path);
 
         // confined: the request is rebuilt from the rewritten argv, so the
@@ -1042,10 +1064,22 @@ mod tests {
             "bg-long-conf",
         )
         .expect("spec builds");
-        assert_eq!(conf.argv.len(), 2, "the payload left the command line: {:?}", conf.argv);
-        assert!(conf.startup.is_none() || startup_probe_eligible(&conf.argv[0]), "probe shape intact");
+        assert_eq!(
+            conf.argv.len(),
+            2,
+            "the payload left the command line: {:?}",
+            conf.argv
+        );
+        assert!(
+            conf.startup.is_none() || startup_probe_eligible(&conf.argv[0]),
+            "probe shape intact"
+        );
         let req = conf.request.as_ref().expect("confined request");
-        assert!(req.command.contains(".sh"), "the request runs the script: {}", req.command);
+        assert!(
+            req.command.contains(".sh"),
+            "the request runs the script: {}",
+            req.command
+        );
         assert!(
             request::command_line(&conf.argv).encode_utf16().count()
                 < request::WINDOWS_CMDLINE_TRIGGER,
@@ -1071,14 +1105,17 @@ mod tests {
     /// End to end: an over-long payload really RUNS from its script file —
     /// the shell opens the forward-slash path, executes the bytes `-c`
     /// would have executed, and the file is gone once the job exits.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn over_long_payload_runs_from_its_script_file() {
         use crate::bg::Handle as _;
-        // ~36 KiB of comments (no output) + the one line that proves it ran:
-        // comfortably over the trigger, and nothing else about it changes
-        let command = format!("{}echo SCRIPT_FILE_OK", "# pad\n".repeat(6_000));
-        let cwd = std::env::current_dir().expect("cwd").to_string_lossy().into_owned();
+        // ~180 KiB of comments (no output) + the one line that proves it ran:
+        // over both the Windows and Linux triggers; nothing else changes.
+        let command = format!("{}echo SCRIPT_FILE_OK", "# pad\n".repeat(20_000));
+        let cwd = std::env::current_dir()
+            .expect("cwd")
+            .to_string_lossy()
+            .into_owned();
         let log = std::env::temp_dir().join("pi-bash-longcmd.log");
         let state = ConvergeState {
             mode: Mode::DangerFullAccess,
@@ -1095,9 +1132,17 @@ mod tests {
             "long-run",
         )
         .expect("spec builds");
-        assert_eq!(spec.argv.len(), 2, "the payload left the command line: {:?}", spec.argv);
+        assert_eq!(
+            spec.argv.len(),
+            2,
+            "the payload left the command line: {:?}",
+            spec.argv
+        );
         let script = spec.cleanup[0].clone();
-        assert!(script.is_file(), "the payload script exists before the spawn");
+        assert!(
+            script.is_file(),
+            "the payload script exists before the spawn"
+        );
 
         let h = proc::Handle::start(spec).expect("spawn");
         let exit = h.wait();
@@ -1106,6 +1151,106 @@ mod tests {
         assert!(body.contains("SCRIPT_FILE_OK"), "payload output: {body:?}");
 
         // and the file dies with the job (its own exit cell, best-effort)
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while script.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!script.exists(), "the payload script is gone with the job");
+        let _ = std::fs::remove_file(&log);
+    }
+
+    /// End to end, CONFINED and READ-ONLY: an over-long payload runs from
+    /// its script file under the real request. Read-only is the
+    /// interesting half — on Linux the broad-read list deliberately
+    /// excludes `/tmp` (where the script lives), so only the explicit
+    /// file grant (`payload::grant_script_read`) lets the confined child
+    /// open it. Skipped with a notice when this host has no shell or no
+    /// working mxc backend (the smoke matrix's machine-class style).
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn over_long_confined_readonly_payload_runs() {
+        use crate::bg::Handle as _;
+        // ~140 KiB: over BOTH ceilings (the Windows joined line and
+        // Linux's per-argument MAX_ARG_STRLEN)
+        let command = format!("{}echo SCRIPT_RO_OK", "# pad\n".repeat(20_000));
+        let cwd = std::env::current_dir()
+            .expect("cwd")
+            .to_string_lossy()
+            .into_owned();
+        let log = std::env::temp_dir().join("pi-bash-longcmd-ro.log");
+        let state = ConvergeState {
+            mode: Mode::Readonly,
+            workspace: crate::policy::canonical(&cwd),
+            temp: std::env::temp_dir().to_string_lossy().into_owned(),
+            extras: vec![],
+        };
+        let spec = match build_spec(
+            &Mode::Readonly,
+            &cwd,
+            &command,
+            &log.to_string_lossy(),
+            &state,
+            "long-ro",
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("SKIP: no shell/runner on this host: {e}");
+                return;
+            }
+        };
+        assert_eq!(
+            spec.argv.len(),
+            2,
+            "the payload left the command line: {:?}",
+            spec.argv
+        );
+        let script = spec.cleanup[0].clone();
+        assert!(
+            script.is_file(),
+            "the payload script exists before the spawn"
+        );
+
+        // The request must let the confined child READ the script: either
+        // an existing root covers it (Windows `C:\`) or the explicit
+        // read-only file grant does (Linux read-only: `/tmp` is not in
+        // the broad-read list).
+        let req = spec.request.as_ref().expect("confined request");
+        let fs = req.filesystem.as_ref().expect("fs policy");
+        let script_s = script.to_string_lossy().replace('\\', "/");
+        let covers = |root: &String| {
+            let root = root.replace('\\', "/");
+            script_s == root
+                || (script_s.starts_with(&root)
+                    && (root.ends_with('/') || script_s[root.len()..].starts_with('/')))
+        };
+        assert!(
+            fs.readonly_paths
+                .iter()
+                .chain(fs.readwrite_paths.iter())
+                .any(covers),
+            "the request must grant read access to the script: {script_s} (ro: {:?}, rw: {:?})",
+            fs.readonly_paths,
+            fs.readwrite_paths
+        );
+
+        let h = match proc::Handle::start(spec) {
+            Ok(h) => h,
+            Err(e) => {
+                // machine-class: no working confined runner here (mxc /
+                // bwrap missing) — the smoke matrix skips the same way
+                eprintln!("SKIP: no working confined runner on this host: {e}");
+                return;
+            }
+        };
+        let exit = h.wait();
+        let body = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(
+            exit.code, 0,
+            "the confined read-only job must run its script file: {exit:?} log={body}"
+        );
+        assert!(body.contains("SCRIPT_RO_OK"), "payload output: {body:?}");
+
+        // cleanup lifecycle: the file dies with the job
         let deadline = Instant::now() + Duration::from_secs(2);
         while script.exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));

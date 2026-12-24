@@ -76,11 +76,7 @@ pub static DENIAL_SIGNATURES: &[&str] = &[
 
 /// The fatal stderr line when the runner died before the command executed.
 /// Exit 0 or signal-death (`None`) is never a runner failure.
-pub fn runner_failure(
-    exit_code: Option<i32>,
-    stderr: &str,
-    rules: &[Rule],
-) -> Option<String> {
+pub fn runner_failure(exit_code: Option<i32>, stderr: &str, rules: &[Rule]) -> Option<String> {
     let code = exit_code?;
     if code == 0 {
         return None;
@@ -125,7 +121,9 @@ pub fn denial(exit_code: Option<i32>, output: &str, signatures: &[&str]) -> bool
         return false;
     }
     let lower = output.to_lowercase();
-    signatures.iter().any(|sig| lower.contains(&sig.to_lowercase()))
+    signatures
+        .iter()
+        .any(|sig| lower.contains(&sig.to_lowercase()))
 }
 
 #[cfg(test)]
@@ -140,16 +138,18 @@ mod tests {
     fn runner_failure_picks_fatal_line() {
         let stderr = "info: loading\n*** fatal error - couldn't create signal pipe\nafter";
         let got = runner_failure(nz(1), stderr, &WINDOWS_RULES);
-        assert_eq!(got.as_deref(), Some("*** fatal error - couldn't create signal pipe"));
+        assert_eq!(
+            got.as_deref(),
+            Some("*** fatal error - couldn't create signal pipe")
+        );
         // case-insensitive signature
-        assert!(runner_failure(nz(1), "Cygwin: Couldn't Create Signal Pipe", &WINDOWS_RULES).is_some());
+        assert!(
+            runner_failure(nz(1), "Cygwin: Couldn't Create Signal Pipe", &WINDOWS_RULES).is_some()
+        );
         // msys object namespace wall
-        assert!(runner_failure(
-            nz(1),
-            "NtCreateDirectoryObject() failed",
-            &WINDOWS_RULES
-        )
-        .is_some());
+        assert!(
+            runner_failure(nz(1), "NtCreateDirectoryObject() failed", &WINDOWS_RULES).is_some()
+        );
     }
 
     #[test]
@@ -166,7 +166,10 @@ mod tests {
             fatal_signatures: vec!["fatal".into()],
             informational_lines: vec!["Fatal (info)".into()],
         }];
-        assert!(runner_failure(nz(2), "fatal here", &rules).is_none(), "exit gate");
+        assert!(
+            runner_failure(nz(2), "fatal here", &rules).is_none(),
+            "exit gate"
+        );
         assert!(runner_failure(nz(3), "fatal here", &rules).is_some());
         assert!(
             runner_failure(nz(3), "fatal (info)", &rules).is_none(),
@@ -176,8 +179,16 @@ mod tests {
 
     #[test]
     fn denial_dialects() {
-        assert!(denial(nz(1), "cat: x: Access is denied.", DENIAL_SIGNATURES));
-        assert!(denial(nz(1), "Access to the path 'C:\\x' is denied.", DENIAL_SIGNATURES));
+        assert!(denial(
+            nz(1),
+            "cat: x: Access is denied.",
+            DENIAL_SIGNATURES
+        ));
+        assert!(denial(
+            nz(1),
+            "Access to the path 'C:\\x' is denied.",
+            DENIAL_SIGNATURES
+        ));
         assert!(denial(nz(1), "cp: PERMISSION DENIED", DENIAL_SIGNATURES));
         assert!(denial(nz(1), "Operation not permitted", DENIAL_SIGNATURES));
         // non-zero is required

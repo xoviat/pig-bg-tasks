@@ -14,17 +14,11 @@ use crate::bg::notify;
 use crate::bg::registry::{Job, JobStatus, Registry};
 use crate::bg::{KILL_GRACE_SECS, MAX_LOG_BYTES, OUTPUT_WATCH_INTERVAL_MS};
 
-/// Enforce the concurrency cap (caller-side check before spawn).
-pub fn assert_job_slot(reg: &Registry) -> Result<(), String> {
-    if reg.at_concurrency_limit() {
-        return Err(
-            "Max concurrent background jobs (16) reached. \
-             Stop or wait for existing jobs before starting new ones."
-                .to_string(),
-        );
-    }
-    Ok(())
-}
+// The concurrency cap is enforced ONLY by the atomic reservation
+// (`Registry::reserve_job_slot`): the cap check and the slot-taking
+// happen in one registry critical section, because a plain
+// check-then-act lets two concurrent calls both pass and spawn past the
+// cap. There is deliberately no second checker with its own wording.
 
 /// Fail fast with the reference's wording.
 pub fn require_existing_cwd(cwd: &str) -> Result<(), String> {
@@ -44,8 +38,12 @@ pub fn is_blank_command(command: &str) -> bool {
 /// half — the killer sets the flag.)
 pub fn status_from_exit(e: &Exit) -> (JobStatus, Option<i32>) {
     match e {
-        Exit { killed: true, code, .. } => (JobStatus::Killed, Some(*code)),
-        Exit { err: Some(_), code, .. } if *code < 0 => (JobStatus::Failed, Some(*code)),
+        Exit {
+            killed: true, code, ..
+        } => (JobStatus::Killed, Some(*code)),
+        Exit {
+            err: Some(_), code, ..
+        } if *code < 0 => (JobStatus::Failed, Some(*code)),
         Exit { code: 0, .. } => (JobStatus::Completed, Some(0)),
         Exit { code, .. } => (JobStatus::Failed, Some(*code)),
     }
@@ -118,7 +116,12 @@ pub fn finish_foreground_job(reg: &Registry, job: &Arc<Job>, exit: Exit) {
 
 /// Flip a running foreground command into a tracked background job
 /// (Ctrl+Shift+B / timeout / steering).
-pub fn promote_to_background(reg: &Registry, tool_call_id: &str, job: &Arc<Job>, should_notify: bool) {
+pub fn promote_to_background(
+    reg: &Registry,
+    tool_call_id: &str,
+    job: &Arc<Job>,
+    should_notify: bool,
+) {
     reg.remove_foreground(tool_call_id);
     job.set_backgrounded(true);
     // First call wins: stamps WHEN the job became a background job, which
@@ -172,11 +175,7 @@ pub fn terminate_job(job: &Arc<Job>, reason: &str) {
 /// suppressed, flip status immediately, and signal when the process actually
 /// died (or after the grace fallback). `bg_stop` / `session_shutdown` wait
 /// on the returned receiver.
-pub fn terminate_job_silently(
-    reg: &Registry,
-    job: &Arc<Job>,
-    reason: &str,
-) -> Receiver<()> {
+pub fn terminate_job_silently(reg: &Registry, job: &Arc<Job>, reason: &str) -> Receiver<()> {
     job.set_notified();
     terminate_job(job, reason);
     job.mark_terminal(JobStatus::Killed, None);
@@ -222,8 +221,7 @@ fn start_cap_watcher(job: &Arc<Job>, interval: Duration) {
             if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&job.log_path) {
                 use std::io::Write;
                 let _ = f.write_all(
-                    "\n[bg-tasks] output exceeded the 64 MiB limit — task killed\n"
-                        .as_bytes(),
+                    "\n[bg-tasks] output exceeded the 64 MiB limit — task killed\n".as_bytes(),
                 );
             }
             job.set_stop_reason("output_limit");
@@ -298,7 +296,10 @@ mod tests {
 
     #[test]
     fn status_from_exit_matrix() {
-        assert!(matches!(status_from_exit(&Exit::killed(1)), (JobStatus::Killed, Some(1))));
+        assert!(matches!(
+            status_from_exit(&Exit::killed(1)),
+            (JobStatus::Killed, Some(1))
+        ));
         assert!(matches!(
             status_from_exit(&Exit::errored("boom")),
             (JobStatus::Failed, Some(-1))
@@ -316,12 +317,16 @@ mod tests {
     #[test]
     fn helpers_match_reference_wording() {
         let r = Registry::new();
-        assert!(assert_job_slot(&r).is_ok());
+        // the cap seam: a fresh registry has all 32 slots to give (the
+        // reservation releases on drop, as every error path does)
+        assert!(r.reserve_job_slot().is_ok());
         // platform-neutral: an existing dir (temp) and a missing one
         let existing = std::env::temp_dir().to_string_lossy().into_owned();
         assert!(require_existing_cwd(&existing).is_ok());
-        let missing =
-            std::env::temp_dir().join("pi-lifecycle-no-such-dir").to_string_lossy().into_owned();
+        let missing = std::env::temp_dir()
+            .join("pi-lifecycle-no-such-dir")
+            .to_string_lossy()
+            .into_owned();
         assert_eq!(
             require_existing_cwd(&missing).unwrap_err(),
             format!("Working directory does not exist: {missing}")
@@ -336,12 +341,23 @@ mod tests {
         let port = Arc::new(MockPort::new());
         reg.set_notifier(port.clone() as Arc<dyn SdkPort>);
         let handle = Arc::new(MockHandle::running());
-        let job = reg.new_running_job("bash-l1", "sleep 999", Some(handle.clone()), "/tmp/l1.log", "tc", "", true);
+        let job = reg.new_running_job(
+            "bash-l1",
+            "sleep 999",
+            Some(handle.clone()),
+            "/tmp/l1.log",
+            "tc",
+            "",
+            true,
+        );
         start_background_job(&reg, &job, true);
         handle.finish(Exit::code(0));
         assert!(await_done(&job, 2_000), "job never completed");
         assert_eq!(job.status(), JobStatus::Completed);
-        assert!(wait_until(2_000, || port.send_count() == 1), "watcher must send");
+        assert!(
+            wait_until(2_000, || port.send_count() == 1),
+            "watcher must send"
+        );
         assert_eq!(port.send_count(), 1, "exactly one notification");
         assert!(port.contents()[0].contains("bash-l1"));
         assert!(reg.find_job("bash-l1").is_some(), "lingers until sweep");
@@ -356,7 +372,15 @@ mod tests {
         let port = Arc::new(MockPort::new());
         reg.set_notifier(port.clone() as Arc<dyn SdkPort>);
         let handle = Arc::new(MockHandle::running());
-        let job = reg.new_running_job("bash-l2", "true", Some(handle.clone()), "/tmp/l2.log", "", "", true);
+        let job = reg.new_running_job(
+            "bash-l2",
+            "true",
+            Some(handle.clone()),
+            "/tmp/l2.log",
+            "",
+            "",
+            true,
+        );
         start_background_job(&reg, &job, false);
         handle.finish(Exit::code(3));
         assert!(await_done(&job, 2_000));
@@ -385,14 +409,25 @@ mod tests {
     fn promote_flips_foreground_to_background() {
         let reg = Registry::new();
         let handle = Arc::new(MockHandle::running());
-        let job = reg.new_running_job("bash-p1", "cmd", Some(handle.clone()), "/tmp/p1.log", "tc9", "", false);
+        let job = reg.new_running_job(
+            "bash-p1",
+            "cmd",
+            Some(handle.clone()),
+            "/tmp/p1.log",
+            "tc9",
+            "",
+            false,
+        );
         reg.set_foreground("tc9", crate::bg::registry::ForegroundSlot::new(|_| {}));
         promote_to_background(&reg, "tc9", &job, false);
         assert!(!reg.foreground_present("tc9"));
         assert!(job.is_backgrounded());
         handle.finish(Exit::code(0));
         assert!(await_done(&job, 2_000));
-        assert!(wait_until(2_000, || reg.counters().1 == 1), "watcher must forget");
+        assert!(
+            wait_until(2_000, || reg.counters().1 == 1),
+            "watcher must forget"
+        );
         let (running_bg, done, _) = reg.counters();
         // job already terminal → not counted as running_bg; done counted on forget
         assert_eq!(running_bg, 0);
@@ -413,18 +448,25 @@ mod tests {
         let reg = Registry::new();
         let handle = Arc::new(MockHandle::running());
         let job = reg.new_running_job(
-            "bash-hp1", "cmd", Some(handle.clone()), "/tmp/hp.log", "tc", "", false,
+            "bash-hp1",
+            "cmd",
+            Some(handle.clone()),
+            "/tmp/hp.log",
+            "tc",
+            "",
+            false,
         );
         reg.set_foreground("tc", crate::bg::registry::ForegroundSlot::new(|_| {}));
         // should_notify=false → this test never arms the 10-minute thread
         promote_to_background(&reg, "tc", &job, false);
         assert!(job.is_backgrounded());
-        assert!(job.promoted_at().is_some(), "promotion starts the hung clock");
+        assert!(
+            job.promoted_at().is_some(),
+            "promotion starts the hung clock"
+        );
         // a task launched as a background task never carries a promotion
         // instant — that is exactly what exempts it from the hung check
-        let launched = reg.new_running_job(
-            "bash-hp2", "cmd", None, "/tmp/hp.log", "", "", true,
-        );
+        let launched = reg.new_running_job("bash-hp2", "cmd", None, "/tmp/hp.log", "", "", true);
         assert!(launched.is_backgrounded());
         assert!(launched.promoted_at().is_none());
     }
@@ -436,7 +478,13 @@ mod tests {
         reg.set_notifier(port.clone() as Arc<dyn SdkPort>);
         let handle = Arc::new(MockHandle::running());
         let job = reg.new_running_job(
-            "bash-hw1", "sleep 999", Some(handle.clone()), "/tmp/hw.log", "tc", "", false,
+            "bash-hw1",
+            "sleep 999",
+            Some(handle.clone()),
+            "/tmp/hw.log",
+            "tc",
+            "",
+            false,
         );
         job.mark_promoted();
         start_hung_watcher_with(&reg, &job, Duration::from_millis(30));
@@ -446,13 +494,19 @@ mod tests {
         );
         {
             let sent = crate::bg::glock(&port.sent);
-            assert_eq!(sent[0].0, crate::bg::notify::TASK_HUNG_NOTIFICATION_CUSTOM_TYPE);
+            assert_eq!(
+                sent[0].0,
+                crate::bg::notify::TASK_HUNG_NOTIFICATION_CUSTOM_TYPE
+            );
             assert!(sent[0].1.contains("bg_list"), "{}", sent[0].1);
             assert!(sent[0].1.contains("bg_stop"), "{}", sent[0].1);
         }
         assert!(job.hung_notified());
         assert!(!job.notified(), "the completion latch stays clean");
-        assert!(reg.find_job("bash-hw1").is_some(), "still live — it is running");
+        assert!(
+            reg.find_job("bash-hw1").is_some(),
+            "still live — it is running"
+        );
         handle.finish(Exit::code(0));
     }
 
@@ -461,9 +515,7 @@ mod tests {
         let reg = Registry::new();
         let port = Arc::new(MockPort::new());
         reg.set_notifier(port.clone() as Arc<dyn SdkPort>);
-        let job = reg.new_running_job(
-            "bash-hw2", "make", None, "/tmp/hw2.log", "tc", "", false,
-        );
+        let job = reg.new_running_job("bash-hw2", "make", None, "/tmp/hw2.log", "tc", "", false);
         job.mark_promoted();
         job.mark_terminal(JobStatus::Completed, Some(0));
         start_hung_watcher_with(&reg, &job, Duration::from_millis(30));
@@ -478,10 +530,19 @@ mod tests {
         let port = Arc::new(MockPort::new());
         reg.set_notifier(port.clone() as Arc<dyn SdkPort>);
         let handle = Arc::new(MockHandle::running());
-        let job = reg.new_running_job("bash-s1", "long", Some(handle.clone()), "/tmp/s1.log", "", "", true);
+        let job = reg.new_running_job(
+            "bash-s1",
+            "long",
+            Some(handle.clone()),
+            "/tmp/s1.log",
+            "",
+            "",
+            true,
+        );
         start_background_job(&reg, &job, true);
         let gone = terminate_job_silently(&reg, &job, "user stop");
-        gone.recv_timeout(Duration::from_secs(5)).expect("death signal");
+        gone.recv_timeout(Duration::from_secs(5))
+            .expect("death signal");
         assert_eq!(job.status(), JobStatus::Killed);
         assert_eq!(job.stop_reason(), "user stop");
         assert!(handle.was_killed());
@@ -522,7 +583,10 @@ mod tests {
         f.seek(SeekFrom::End(-64)).unwrap();
         let mut tail = String::new();
         f.read_to_string(&mut tail).unwrap();
-        assert!(tail.contains("output exceeded the 64 MiB limit"), "tail: {tail}");
+        assert!(
+            tail.contains("output exceeded the 64 MiB limit"),
+            "tail: {tail}"
+        );
         let _ = std::fs::remove_file(&log);
     }
 
@@ -561,7 +625,10 @@ mod tests {
         start_background_job(&reg, &job, true);
         h.kill();
         assert!(await_done(&job, 2_000));
-        assert!(wait_until(2_000, || port.send_count() == 1), "watcher must send");
+        assert!(
+            wait_until(2_000, || port.send_count() == 1),
+            "watcher must send"
+        );
         assert_eq!(port.send_count(), 1);
     }
 }

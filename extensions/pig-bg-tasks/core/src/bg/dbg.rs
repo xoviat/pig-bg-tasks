@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use crate::bg::glock;
 
@@ -18,7 +18,9 @@ static MU: Mutex<()> = Mutex::new(());
 
 /// Trace file location (`%TEMP%\pi-bg-tasks\bash-calls.jsonl`).
 pub fn path() -> PathBuf {
-    std::env::temp_dir().join("pi-bg-tasks").join("bash-calls.jsonl")
+    std::env::temp_dir()
+        .join("pi-bg-tasks")
+        .join("bash-calls.jsonl")
 }
 
 /// Append one record. Never panics or fails the caller.

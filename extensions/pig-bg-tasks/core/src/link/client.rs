@@ -9,9 +9,9 @@
 
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
-use crate::link::{ASK_TIMEOUT, Ask, Policy, PROTOCOL_VERSION, Stream, read_line, write_line};
+use crate::link::{read_line, write_line, Ask, Policy, Stream, ASK_TIMEOUT, PROTOCOL_VERSION};
 
 /// One settled answer from the parent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,7 +32,10 @@ const DIAL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// A read deadline (`SO_RCVTIMEO`) surfaces as `WouldBlock`/`TimedOut`.
 fn is_timeout(e: &std::io::Error) -> bool {
-    matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
 }
 
 /// One request over a fresh connection to `session_id`'s single endpoint
@@ -108,13 +111,11 @@ fn request(
         if reply.get("ok").and_then(Value::as_bool) == Some(true) {
             return Ok(reply);
         }
-        return Err(
-            reply
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("the peer refused the request")
-                .to_string(),
-        );
+        return Err(reply
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("the peer refused the request")
+            .to_string());
     }
     Err(format!(
         "no pig-bg-tasks listener reachable for {who} session {session_id} ({last})"
@@ -294,13 +295,11 @@ pub fn watch_tasks(session_id: &str) -> Result<Watch, String> {
             }
         };
         if reply.get("ok").and_then(Value::as_bool) != Some(true) {
-            return Err(
-                reply
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("the peer refused the request")
-                    .to_string(),
-            );
+            return Err(reply
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("the peer refused the request")
+                .to_string());
         }
         let busy = reply.get("busy").and_then(Value::as_bool).ok_or_else(|| {
             format!("malformed watch ack from parent session {session_id} (no busy state)")
@@ -355,7 +354,10 @@ pub fn ask_with_timeout(
         .ok_or_else(|| {
             format!(
                 "malformed decision from parent session {parent_session}: {}",
-                reply.get("decision").and_then(Value::as_str).unwrap_or("missing")
+                reply
+                    .get("decision")
+                    .and_then(Value::as_str)
+                    .unwrap_or("missing")
             )
         })?;
     Ok(AskOutcome {
@@ -382,8 +384,14 @@ pub fn ask_with_timeout(
 pub fn verdict_decision(out: &AskOutcome) -> crate::escalate::Decision {
     use crate::escalate::Decision;
     match out.decision.as_str() {
-        "allow" => Decision { choice: "Allow once".to_string(), reason: String::new() },
-        "deny" => Decision { choice: "Deny".to_string(), reason: out.reason.clone() },
+        "allow" => Decision {
+            choice: "Allow once".to_string(),
+            reason: String::new(),
+        },
+        "deny" => Decision {
+            choice: "Deny".to_string(),
+            reason: out.reason.clone(),
+        },
         _ => Decision::default(), // cancelled: nothing approved
     }
 }
@@ -408,12 +416,7 @@ mod tests {
             child_pid: 1,
             started_at_ms: 0,
         };
-        let e = ask_with_timeout(
-            "no-such-session",
-            &ask,
-            Duration::from_millis(500),
-        )
-        .unwrap_err();
+        let e = ask_with_timeout("no-such-session", &ask, Duration::from_millis(500)).unwrap_err();
         assert!(e.contains("no pig-bg-tasks listener reachable"), "{e}");
         // the push half of the same socket fails the same way (fail-closed)
         let policy = Policy {

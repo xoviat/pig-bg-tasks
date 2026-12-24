@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::bg::glock;
 use crate::bg::handle::{Exit, ExitState, Handle};
-use crate::bg::port::{CustomMessage, SendOptions, SdkPort};
+use crate::bg::port::{CustomMessage, SdkPort, SendOptions};
 
 /// A handle whose death the test controls. First write to the exit cell wins,
 /// exactly like a real spawn (an already-dead process cannot be re-killed).
@@ -24,12 +24,20 @@ impl MockHandle {
     pub(crate) fn exited(exit: Exit) -> Self {
         let state = ExitState::new();
         state.set(exit);
-        MockHandle { pid: 4242, killed: AtomicBool::new(false), state }
+        MockHandle {
+            pid: 4242,
+            killed: AtomicBool::new(false),
+            state,
+        }
     }
 
     /// Still running: `finish()` or `kill()` publishes the exit.
     pub(crate) fn running() -> Self {
-        MockHandle { pid: 4243, killed: AtomicBool::new(false), state: ExitState::new() }
+        MockHandle {
+            pid: 4243,
+            killed: AtomicBool::new(false),
+            state: ExitState::new(),
+        }
     }
 
     /// Test hook: the spawn exits on its own (no kill flag).

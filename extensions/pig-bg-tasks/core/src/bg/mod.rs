@@ -26,8 +26,8 @@ pub mod ui;
 pub(crate) mod mock;
 
 pub use handle::{Exit, ExitState, Handle};
-pub use port::{CustomMessage, SendOptions, SdkPort};
-pub use registry::{BackgroundReason, ForegroundSlot, Job, JobStatus, Registry};
+pub use port::{CustomMessage, SdkPort, SendOptions};
+pub use registry::{BackgroundReason, ForegroundSlot, Job, JobSlot, JobStatus, Registry};
 
 use std::sync::{Mutex, MutexGuard};
 
@@ -41,7 +41,10 @@ pub const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
 pub const OUTPUT_WATCH_INTERVAL_MS: u64 = 2_000;
 pub const KILL_GRACE_SECS: u64 = 5;
 pub const RECENT_TERMINAL_KEEP: usize = 20;
-pub const MAX_CONCURRENT_JOBS: usize = 16;
+/// The running-job cap: foreground AND background jobs both register in
+/// the map, so both count; a reservation held between a spawn and its
+/// registration counts too (see `Registry::reserve_job_slot`).
+pub const MAX_CONCURRENT_JOBS: usize = 32;
 pub const STALE_LOG_MAX_AGE_SECS: u64 = 24 * 60 * 60;
 pub const FOREGROUND_TAIL_BYTES: i64 = 4_096;
 /// A task that was backgrounded from the foreground (timeout auto-background,

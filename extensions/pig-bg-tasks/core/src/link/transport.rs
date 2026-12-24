@@ -48,13 +48,19 @@ impl Listener {
         let inner = UnixListener::bind(path)?;
         #[cfg(unix)]
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-        Ok(Listener { inner, path: path.to_path_buf() })
+        Ok(Listener {
+            inner,
+            path: path.to_path_buf(),
+        })
     }
 
     /// Accept one child connection (blocking).
     pub fn accept(&self) -> io::Result<Stream> {
         let (s, _) = self.inner.accept()?;
-        Ok(Stream(s))
+        Ok(Stream {
+            inner: s,
+            pending: Vec::new(),
+        })
     }
 }
 
@@ -75,36 +81,84 @@ impl Drop for Listener {
 }
 
 /// One connected peer.
-pub struct Stream(UnixStream);
+pub struct Stream {
+    inner: UnixStream,
+    /// Bytes a read already pulled past the previous frame's newline: two
+    /// frames that coalesce in the socket buffer are read as two frames
+    /// — never one frame plus a silently discarded one (a lost `busy`
+    /// flip would suppress a real transition for that subscriber).
+    pending: Vec<u8>,
+}
 
 impl Stream {
     /// Dial an endpoint. A missing/stale endpoint fails fast (the caller
     /// retries across endpoints and attempts).
     pub fn connect(path: &Path) -> io::Result<Stream> {
-        UnixStream::connect(path).map(Stream)
+        UnixStream::connect(path).map(|inner| Stream {
+            inner,
+            pending: Vec::new(),
+        })
     }
 
     pub fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()> {
-        self.0.set_read_timeout(d)
+        self.inner.set_read_timeout(d)
     }
 
     pub fn set_write_timeout(&self, d: Option<Duration>) -> io::Result<()> {
-        self.0.set_write_timeout(d)
+        self.inner.set_write_timeout(d)
+    }
+
+    /// Read one `\n`-terminated frame (bounded, `\r` tolerated), retaining
+    /// every byte past the newline for the next call — a burst of frames
+    /// arriving in ONE kernel read parses as the frames it contains.
+    pub fn read_line(&mut self) -> io::Result<String> {
+        let mut buf = std::mem::take(&mut self.pending);
+        let mut chunk = [0u8; 4096];
+        loop {
+            if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                let rest = buf.split_off(pos + 1);
+                buf.truncate(pos);
+                self.pending = rest;
+                break;
+            }
+            if buf.len() > super::MAX_LINE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "link frame too large",
+                ));
+            }
+            let n = self.inner.read(&mut chunk)?;
+            if n == 0 {
+                if buf.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "peer closed the link",
+                    ));
+                }
+                break; // partial line at EOF — the caller sees what arrived
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        while buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+        String::from_utf8(buf)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "link frame is not UTF-8"))
     }
 }
 
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.read(buf)
+        self.inner.read(buf)
     }
 }
 
 impl Write for Stream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.write(buf)
+        self.inner.write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
+        self.inner.flush()
     }
 }

@@ -33,13 +33,13 @@
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use crate::link::{
-    self, IO_TIMEOUT, Listener, Policy, PROTOCOL_VERSION, Stream, Verdict, read_line, write_line,
+    self, read_line, write_line, Listener, Policy, Stream, Verdict, IO_TIMEOUT, PROTOCOL_VERSION,
 };
 
 /// Ask the user this session's question and return their verdict
@@ -104,7 +104,10 @@ fn note_child(session: &str, pid: u32) {
     let mut g = lock(&CHILDREN);
     match g.iter_mut().find(|c| c.session == session) {
         Some(c) => c.pid = pid,
-        None => g.push(Child { session: session.to_string(), pid }),
+        None => g.push(Child {
+            session: session.to_string(),
+            pid,
+        }),
     }
 }
 
@@ -305,7 +308,10 @@ pub fn is_running() -> bool {
 
 /// The bound endpoint of the running link (tests / diagnostics).
 pub fn endpoints() -> Vec<PathBuf> {
-    lock(&RUNNING).as_ref().map(|r| r.paths.clone()).unwrap_or_default()
+    lock(&RUNNING)
+        .as_ref()
+        .map(|r| r.paths.clone())
+        .unwrap_or_default()
 }
 
 /// The fan-out set for a policy push: this session's live opts plus the
@@ -332,14 +338,18 @@ fn fanout() -> Option<(Arc<ServerOpts>, Vec<String>)> {
 /// Detached — the switch never waits on a child; a child that is gone is
 /// traced and skipped. No running link or no children ⇒ no-op.
 pub fn broadcast_policy() {
-    let Some((opts, children)) = fanout() else { return };
+    let Some((opts, children)) = fanout() else {
+        return;
+    };
     std::thread::spawn(move || deliver_policy(&opts, &children));
 }
 
 /// [`broadcast_policy`] on the calling thread (tests / diagnostics).
 /// Returns how many children acknowledged the new level.
 pub fn broadcast_policy_now() -> usize {
-    let Some((opts, children)) = fanout() else { return 0 };
+    let Some((opts, children)) = fanout() else {
+        return 0;
+    };
     deliver_policy(&opts, &children)
 }
 
@@ -352,10 +362,12 @@ pub fn broadcast_policy_now() -> usize {
 /// No link ⇒ the call returns at once; with a link it always refreshes
 /// the remembered state (so a subscriber that arrives mid-task is told the
 /// truth) but only a *flip* earns a frame. No socket I/O on this path
-/// either way — the busy state is read **outside** every lock (the
-/// registry's hooks call this with no registry lock held, and the read
-/// takes one), and delivery is a channel hand-off, so the caller (a
-/// task's start or exit path) never waits on a peer.
+/// either way — the live read, the `last` compare-and-advance and the
+/// channel hand-off all happen under the WATCH lock (lock order: WATCH →
+/// registry; the registry's hooks call this with no registry lock held),
+/// so a start flip and an exit flip can never apply stale values out of
+/// order — and delivery is still just a channel hand-off, so the caller
+/// (a task's start or exit path) never waits on a peer.
 pub fn broadcast_busy() {
     push_busy();
 }
@@ -378,9 +390,12 @@ fn push_busy() -> usize {
     };
     // Read the state even with nobody watching: it keeps `last` truthful,
     // so a subscriber that arrives mid-task is told "busy" instead of a
-    // state that went stale while the set was empty.
-    let busy = (opts.tasks_busy)();
+    // state that went stale while the set was empty. The read runs UNDER
+    // the WATCH lock, so the compare/advance below and the frames handed
+    // to subscribers can never be overtaken by a concurrent flip that
+    // read an older state (the stale-read-before-WATCH-lock race).
     let mut w = lock(&WATCH);
+    let busy = (opts.tasks_busy)();
     if w.last == Some(busy) {
         return 0; // no flip, no frame
     }
@@ -522,10 +537,10 @@ fn stream_events(mut stream: Stream, watch: Watch) {
                 frames += 1;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => match stream.read(&mut probe) {
-                Ok(0) => break, // peer closed the connection
-                Ok(_) => {}     // stray bytes — one request per connection, ignored
+                Ok(0) => break,                    // peer closed the connection
+                Ok(_) => {} // stray bytes — one request per connection, ignored
                 Err(e) if read_timed_out(&e) => {} // still alive, nothing pending
-                Err(_) => break,                   // broken connection
+                Err(_) => break, // broken connection
             },
             Err(mpsc::RecvTimeoutError::Disconnected) => break, // link stopped
         }
@@ -538,7 +553,10 @@ fn stream_events(mut stream: Stream, watch: Watch) {
 
 /// A read deadline (`SO_RCVTIMEO`) surfaces as `WouldBlock`/`TimedOut`.
 fn read_timed_out(e: &std::io::Error) -> bool {
-    matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
 }
 
 fn ok(fields: Value) -> Value {
@@ -688,7 +706,9 @@ fn handle_ask(req: &Value, opts: &ServerOpts) -> Value {
         "mode": ask.mode, "summary": ask.summary
     }));
     let Some(approver) = opts.approver.as_ref() else {
-        crate::bg::dbg::trace(json!({"phase": "link_ask_refused", "ask": ask.uuid, "why": "no ui"}));
+        crate::bg::dbg::trace(
+            json!({"phase": "link_ask_refused", "ask": ask.uuid, "why": "no ui"}),
+        );
         return err(
             "the parent session has no approval channel (it is headless) — the escalation stays denied",
         );
@@ -726,7 +746,7 @@ fn handle_ask(req: &Value, opts: &ServerOpts) -> Value {
 mod tests {
     use super::*;
     use crate::bg::registry::{JobStatus, Registry};
-    use crate::link::{Ask, client};
+    use crate::link::{client, Ask};
 
     fn opts(session: &str) -> ServerOpts {
         ServerOpts {
@@ -796,8 +816,8 @@ mod tests {
         assert_eq!(paths.len(), 1, "one socket per session: {paths:?}");
         assert_eq!(paths[0], link::endpoint("sess-policy"), "{paths:?}");
         assert!(is_running());
-        let policy = client::fetch_policy("sess-policy", "child-1")
-            .expect("policy over the socket");
+        let policy =
+            client::fetch_policy("sess-policy", "child-1").expect("policy over the socket");
         assert_eq!(policy.mode, "workspace-write");
         assert_eq!(policy.extras, vec![r"C:\cache".to_string()]);
         // the child that asked is now reachable for policy pushes
@@ -848,9 +868,7 @@ mod tests {
         );
         assert!(
             seen("link_stopped", &|r| {
-                r["session"] == sid
-                    && r["reason"] == "test-shutdown"
-                    && r["thread_exited"] == true
+                r["session"] == sid && r["reason"] == "test-shutdown" && r["thread_exited"] == true
             }),
             "link_stopped carries session + reason + thread outcome"
         );
@@ -869,12 +887,18 @@ mod tests {
         // (a) allow
         let parent = "sess-ask".to_string();
         let asker = std::thread::spawn(move || client::ask(&parent, &ask("a-1")));
-        let seen = rx_ask.recv_timeout(Duration::from_secs(5)).expect("the dialog saw the ask");
+        let seen = rx_ask
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the dialog saw the ask");
         assert_eq!(seen.uuid, "a-1");
         assert_eq!(seen.mode, "danger-full-access");
         assert_eq!(seen.summary, "git push");
         assert_eq!(seen.child_session, "child-1");
-        assert!(seen.title.starts_with("Sandbox escalation:"), "{}", seen.title);
+        assert!(
+            seen.title.starts_with("Sandbox escalation:"),
+            "{}",
+            seen.title
+        );
         tx_dec.send(Verdict::Allow).expect("answer");
         let out = asker.join().expect("ask thread").expect("allow");
         assert!(out.allow());
@@ -883,8 +907,12 @@ mod tests {
         // (b) deny with a reason
         let parent = "sess-ask".to_string();
         let asker = std::thread::spawn(move || client::ask(&parent, &ask("a-2")));
-        rx_ask.recv_timeout(Duration::from_secs(5)).expect("second ask");
-        tx_dec.send(Verdict::Deny("never touch the shared repo".into())).expect("answer");
+        rx_ask
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second ask");
+        tx_dec
+            .send(Verdict::Deny("never touch the shared repo".into()))
+            .expect("answer");
         let out = asker.join().expect("ask thread").expect("deny frame");
         assert!(!out.allow());
         assert_eq!(out.reason, "never touch the shared repo");
@@ -892,7 +920,9 @@ mod tests {
         // (c) cancelled dialog
         let parent = "sess-ask".to_string();
         let asker = std::thread::spawn(move || client::ask(&parent, &ask("a-3")));
-        rx_ask.recv_timeout(Duration::from_secs(5)).expect("third ask");
+        rx_ask
+            .recv_timeout(Duration::from_secs(5))
+            .expect("third ask");
         tx_dec.send(Verdict::Cancelled).expect("answer");
         let out = asker.join().expect("ask thread").expect("cancel frame");
         assert!(!out.allow());
@@ -954,36 +984,47 @@ mod tests {
 
         // (a) allow: approve blocks, the parent's dialog allows, mode widens
         let ui = relay("sess-approve".into(), "ap-1".into());
-        let approver_thread =
-            std::thread::spawn(move || crate::escalate::approve(&req(), &ui));
-        let seen = rx_ask.recv_timeout(Duration::from_secs(5)).expect("dialog saw the ask");
+        let approver_thread = std::thread::spawn(move || crate::escalate::approve(&req(), &ui));
+        let seen = rx_ask
+            .recv_timeout(Duration::from_secs(5))
+            .expect("dialog saw the ask");
         assert_eq!(seen.uuid, "ap-1");
         tx_dec.send(Verdict::Allow).expect("answer");
         assert_eq!(
-            approver_thread.join().expect("approve thread").expect("allowed"),
+            approver_thread
+                .join()
+                .expect("approve thread")
+                .expect("allowed"),
             crate::policy::Mode::DangerFullAccess
         );
 
         // (b) deny with a reason: the ladder's byte-stable wording carries
         //     the parent's reason to the child
         let ui = relay("sess-approve".into(), "ap-2".into());
-        let approver_thread =
-            std::thread::spawn(move || crate::escalate::approve(&req(), &ui));
-        rx_ask.recv_timeout(Duration::from_secs(5)).expect("second ask");
-        tx_dec.send(Verdict::Deny("never touch the shared repo".into())).expect("answer");
+        let approver_thread = std::thread::spawn(move || crate::escalate::approve(&req(), &ui));
+        rx_ask
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second ask");
+        tx_dec
+            .send(Verdict::Deny("never touch the shared repo".into()))
+            .expect("answer");
         let e = approver_thread.join().expect("approve thread").unwrap_err();
         assert!(
             e.contains("the user rejected escalating this command to \"danger-full-access\""),
             "{e}"
         );
-        assert!(e.ends_with(". The user's reason: never touch the shared repo"), "{e}");
+        assert!(
+            e.ends_with(". The user's reason: never touch the shared repo"),
+            "{e}"
+        );
 
         // (c) a dismissed dialog approves nothing — the ladder reports the
         //     cancellation
         let ui = relay("sess-approve".into(), "ap-3".into());
-        let approver_thread =
-            std::thread::spawn(move || crate::escalate::approve(&req(), &ui));
-        rx_ask.recv_timeout(Duration::from_secs(5)).expect("third ask");
+        let approver_thread = std::thread::spawn(move || crate::escalate::approve(&req(), &ui));
+        rx_ask
+            .recv_timeout(Duration::from_secs(5))
+            .expect("third ask");
         tx_dec.send(Verdict::Cancelled).expect("answer");
         let e = approver_thread.join().expect("approve thread").unwrap_err();
         assert!(e.contains("was cancelled"), "{e}");
@@ -1032,7 +1073,9 @@ mod tests {
             // exactly as many connections as the pushes below send, then
             // drop the listener (which removes the socket file)
             for _ in 0..2 {
-                let Ok(stream) = child_listener.accept() else { break };
+                let Ok(stream) = child_listener.accept() else {
+                    break;
+                };
                 serve(stream, child_opts.clone());
             }
             drop(child_listener);
@@ -1063,9 +1106,18 @@ mod tests {
             temp: "C:\\Temp".into(),
             extras: vec![r"C:\new".into()],
         };
-        assert_eq!(broadcast_policy_now(), 1, "the child acknowledged the narrow");
-        let (sender, p) = rx.recv_timeout(Duration::from_secs(5)).expect("narrow push");
-        assert_eq!(sender, "sess-broadcast", "the frame names the pushing parent");
+        assert_eq!(
+            broadcast_policy_now(),
+            1,
+            "the child acknowledged the narrow"
+        );
+        let (sender, p) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("narrow push");
+        assert_eq!(
+            sender, "sess-broadcast",
+            "the frame names the pushing parent"
+        );
         assert_eq!(p.mode, "read-only");
         assert_eq!(p.extras, vec![r"C:\new".to_string()]);
 
@@ -1076,7 +1128,11 @@ mod tests {
             temp: "C:\\Temp".into(),
             extras: vec![r"C:\new".into()],
         };
-        assert_eq!(broadcast_policy_now(), 1, "the child acknowledged the widen");
+        assert_eq!(
+            broadcast_policy_now(),
+            1,
+            "the child acknowledged the widen"
+        );
         let (sender, p) = rx.recv_timeout(Duration::from_secs(5)).expect("widen push");
         assert_eq!(sender, "sess-broadcast");
         assert_eq!(p.mode, "danger-full-access");
@@ -1099,12 +1155,19 @@ mod tests {
         assert_eq!(ack["busy"], true, "the parsed field is unchanged");
         assert_eq!(ack["deprecated"], true);
         assert_eq!(ack["use"], "pi.events.on('pig-bg-tasks:status')");
-        assert_eq!(watch_ack(false)["busy"], false, "both states ack the same way");
+        assert_eq!(
+            watch_ack(false)["busy"],
+            false,
+            "both states ack the same way"
+        );
         // …and extra fields cannot break a consumer: both the Rust client
         // and the Go test client read `busy` by name from the JSON object
         // (a Go `json.Unmarshal` into a struct with `busy` only ignores
         // everything else, as the JSON spec requires)
-        assert!(ack.get("busy").is_some_and(|b| b.is_boolean()), "busy stays a bool");
+        assert!(
+            ack.get("busy").is_some_and(|b| b.is_boolean()),
+            "busy stays a bool"
+        );
     }
 
     /// `watch-tasks` over the socket: the ack snapshots the current busy
@@ -1155,7 +1218,10 @@ mod tests {
         busy.store(true, Ordering::SeqCst);
         assert_eq!(broadcast_busy_now(), 0, "nobody is watching yet");
         let mut w3 = client::watch_tasks("sess-watch").expect("late subscribe");
-        assert!(w3.busy(), "the ack carries the flip that happened unwatched");
+        assert!(
+            w3.busy(),
+            "the ack carries the flip that happened unwatched"
+        );
 
         // (f) a stopped link ends the subscription (the peer sees the close)
         stop();
@@ -1182,21 +1248,89 @@ mod tests {
         let mut w = client::watch_tasks("sess-watch-reg").expect("subscribe");
         assert!(!w.busy(), "nothing is running yet");
 
-        let job = reg.new_running_job(
-            "bash-w1",
-            "sleep 1",
-            None,
-            "/tmp/w1.log",
-            "tc",
-            "",
-            true,
-        );
+        let job = reg.new_running_job("bash-w1", "sleep 1", None, "/tmp/w1.log", "tc", "", true);
         assert!(busy_event(&mut w), "a started task flips the link to busy");
 
         job.mark_terminal(JobStatus::Completed, Some(0));
         assert!(!busy_event(&mut w), "the stopped task flips it back");
 
         // Still quiet afterwards — the flip already landed.
+        assert_eq!(w.recv(Duration::from_millis(300)), client::Event::Timeout);
+        stop();
+    }
+
+    /// THE stale-read regression: a busy-state read must not happen
+    /// outside the WATCH lock. While one flip is inside its live read, a
+    /// second flip may not start its own read — so two concurrent
+    /// start/exit notifications can never compare/advance `last` and hand
+    /// frames off out of order (the older read landing last and
+    /// suppressing the next real transition). Deterministic: the first
+    /// read parks on a channel the test controls, and the second caller
+    /// is asserted to make no progress until the first is released.
+    #[test]
+    fn a_busy_read_is_serialized_with_the_frame_handoff() {
+        let _t = crate::link::test_mu::lock();
+        use std::sync::atomic::AtomicUsize;
+
+        let gate = Arc::new(AtomicBool::new(false)); // armed AFTER the subscribe
+        let gated_reads = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx)); // `Receiver` is not `Sync`
+
+        let mut o = opts("sess-read-serial");
+        {
+            let gate = gate.clone();
+            let gated_reads = gated_reads.clone();
+            let release_rx = release_rx.clone();
+            o.tasks_busy = Arc::new(move || {
+                if !gate.load(Ordering::SeqCst) {
+                    return false; // pre-arm reads (the subscribe ack): idle
+                }
+                let n = gated_reads.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // The flip under test: parks INSIDE the critical
+                    // section, reporting "busy" once released.
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    return true;
+                }
+                false // the concurrent flip reads the state after it moved on
+            });
+        }
+        start(o);
+        let mut w = client::watch_tasks("sess-read-serial").expect("subscribe");
+        assert!(!w.busy(), "the ack snapshots an idle link");
+
+        gate.store(true, Ordering::SeqCst);
+        let first = std::thread::spawn(broadcast_busy_now);
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first read entered");
+
+        let second = std::thread::spawn(broadcast_busy_now);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            gated_reads.load(Ordering::SeqCst),
+            1,
+            "the second flip must not start its read while the first is in flight"
+        );
+
+        release_tx.send(()).expect("release the first read");
+        assert_eq!(
+            first.join().expect("first flip"),
+            1,
+            "the busy frame landed"
+        );
+        assert_eq!(
+            second.join().expect("second flip"),
+            1,
+            "the idle frame landed"
+        );
+        // Frames arrive in the order the reads were allowed to finish:
+        // busy first, then not-busy — never the stale value applied last.
+        assert!(busy_event(&mut w), "the busy flip first");
+        assert!(!busy_event(&mut w), "…then the not-busy flip");
         assert_eq!(w.recv(Duration::from_millis(300)), client::Event::Timeout);
         stop();
     }
@@ -1236,6 +1370,9 @@ mod tests {
         let bad = json!({"v": PROTOCOL_VERSION, "parent": "sess-x"});
         let reply = handle_policy_update(&bad, &o);
         assert_eq!(reply.get("ok"), Some(&Value::Bool(false)), "{reply}");
-        assert!(reply["error"].as_str().unwrap().contains("malformed"), "{reply}");
+        assert!(
+            reply["error"].as_str().unwrap().contains("malformed"),
+            "{reply}"
+        );
     }
 }

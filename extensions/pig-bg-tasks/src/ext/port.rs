@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use crate::bg::port::{CustomMessage, SendOptions, SdkPort};
+use crate::bg::port::{CustomMessage, SdkPort, SendOptions};
 use pig_sdk::{Context, SendMessageOptions};
 use serde_json::Value;
 
@@ -46,25 +46,31 @@ impl SdkPort for CtxPort {
             Some(Value::Array(items)) => {
                 let lines: Vec<String> = items
                     .iter()
-                    .map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))
+                    .map(|v| {
+                        v.as_str()
+                            .map(String::from)
+                            .unwrap_or_else(|| v.to_string())
+                    })
                     .collect();
                 self.ctx
-                    .set_widget_renderer(
-                        key,
-                        Some(move |_width: u32| lines.clone()),
-                        options,
-                    )
+                    .set_widget_renderer(key, Some(move |_width: u32| lines.clone()), options)
                     .map_err(|e| e.to_string())
             }
             _ => {
                 let clear: Option<fn(u32) -> Vec<String>> = None;
-                self.ctx.set_widget_renderer(key, clear, None).map_err(|e| e.to_string())
+                self.ctx
+                    .set_widget_renderer(key, clear, None)
+                    .map_err(|e| e.to_string())
             }
         }
     }
 
     fn send_custom_message(&self, msg: CustomMessage, opts: SendOptions) -> Result<(), String> {
-        let details = if msg.details.is_null() { None } else { Some(msg.details) };
+        let details = if msg.details.is_null() {
+            None
+        } else {
+            Some(msg.details)
+        };
         self.ctx
             .send_custom_message(
                 &pig_sdk::CustomMessage {

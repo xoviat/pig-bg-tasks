@@ -53,10 +53,7 @@ type Notify<'a> = Option<&'a dyn Fn(&str, &str)>;
 /// Pause every running foreground command (the bash tool's result already
 /// tells the model what happened; we only toast). Returns false when there
 /// was nothing to pause.
-pub fn background_active_foreground(
-    reg: &Registry,
-    notify: Notify<'_>,
-) -> bool {
+pub fn background_active_foreground(reg: &Registry, notify: Notify<'_>) -> bool {
     let slots = reg.take_foreground_slots();
     if slots.is_empty() {
         if let Some(n) = notify {
@@ -115,7 +112,11 @@ pub fn format_job_line(job: &Job) -> String {
         let bg = if job.is_backgrounded() { "bg" } else { "fg" };
         return format!("{head} ▶ {bg} ({dur}) {cmd}{suffix}");
     }
-    let glyph = if job.status() == JobStatus::Completed { "✓" } else { "✗" };
+    let glyph = if job.status() == JobStatus::Completed {
+        "✓"
+    } else {
+        "✗"
+    };
     let exit = job
         .exit_code()
         .map(|c| format!(" exit={c}"))
@@ -160,8 +161,8 @@ mod tests {
     use super::*;
     use crate::bg::mock::MockPort;
     use crate::bg::registry::ForegroundSlot;
-    use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
 
     #[test]
     fn duration_formats() {
@@ -173,13 +174,32 @@ mod tests {
     #[test]
     fn job_line_running_and_terminal() {
         let reg = Registry::new();
-        let j = reg.new_running_job("bash-ab12cd34", "make all >/dev/null", None, "/tmp/x.log", "tc", "", false);
+        let j = reg.new_running_job(
+            "bash-ab12cd34",
+            "make all >/dev/null",
+            None,
+            "/tmp/x.log",
+            "tc",
+            "",
+            false,
+        );
         let line = format_job_line(&j);
         assert_eq!(line, "bash-ab12cd34 ▶ fg (0s) make all >/dev/null");
 
-        let j2 = reg.new_running_job("bash-done", "make", None, "/tmp/x.log", "tc", "build", false);
+        let j2 = reg.new_running_job(
+            "bash-done",
+            "make",
+            None,
+            "/tmp/x.log",
+            "tc",
+            "build",
+            false,
+        );
         j2.mark_terminal(JobStatus::Completed, Some(0));
-        assert_eq!(format_job_line(&j2), "build (bash-done) ✓ completed exit=0 make");
+        assert_eq!(
+            format_job_line(&j2),
+            "build (bash-done) ✓ completed exit=0 make"
+        );
 
         let j3 = reg.new_running_job("bash-fail", "make", None, "/tmp/x.log", "tc", "", false);
         j3.mark_terminal(JobStatus::Failed, Some(2));
@@ -240,17 +260,26 @@ mod tests {
         let reg = Registry::new();
         let paused = Arc::new(AtomicUsize::new(0));
         let counter = paused.clone();
-        reg.set_foreground("tc1", ForegroundSlot::new(move |_| {
-            counter.fetch_add(1, Ordering::SeqCst);
-        }));
+        reg.set_foreground(
+            "tc1",
+            ForegroundSlot::new(move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
         let counter = paused.clone();
-        reg.set_foreground("tc2", ForegroundSlot::new(move |_| {
-            counter.fetch_add(1, Ordering::SeqCst);
-        }));
+        reg.set_foreground(
+            "tc2",
+            ForegroundSlot::new(move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
         let toasts = std::cell::RefCell::new(Vec::<(String, String)>::new());
-        let ok = background_active_foreground(&reg, Some(&|m: &str, l: &str| {
-            toasts.borrow_mut().push((m.to_string(), l.to_string()));
-        }));
+        let ok = background_active_foreground(
+            &reg,
+            Some(&|m: &str, l: &str| {
+                toasts.borrow_mut().push((m.to_string(), l.to_string()));
+            }),
+        );
         assert!(ok);
         assert_eq!(paused.load(Ordering::SeqCst), 2);
         assert_eq!(
@@ -259,14 +288,20 @@ mod tests {
         );
         assert!(!reg.foreground_present("tc1"));
         // nothing left → warning toast + false
-        let ok2 = background_active_foreground(&reg, Some(&|m: &str, l: &str| {
-            toasts.borrow_mut().push((m.to_string(), l.to_string()));
-        }));
+        let ok2 = background_active_foreground(
+            &reg,
+            Some(&|m: &str, l: &str| {
+                toasts.borrow_mut().push((m.to_string(), l.to_string()));
+            }),
+        );
         assert!(!ok2);
         assert_eq!(toasts.borrow().len(), 2);
         assert_eq!(
             toasts.borrow()[1],
-            ("No running foreground process to background.".into(), "warning".into())
+            (
+                "No running foreground process to background.".into(),
+                "warning".into()
+            )
         );
     }
 
@@ -275,10 +310,13 @@ mod tests {
         let reg = Registry::new();
         let paused = Arc::new(AtomicUsize::new(0));
         let c = paused.clone();
-        reg.set_foreground("tc", ForegroundSlot::new(move |r| {
-            assert_eq!(r, BackgroundReason::Steer);
-            c.fetch_add(1, Ordering::SeqCst);
-        }));
+        reg.set_foreground(
+            "tc",
+            ForegroundSlot::new(move |r| {
+                assert_eq!(r, BackgroundReason::Steer);
+                c.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
         assert!(pause_all_foreground(&reg, BackgroundReason::Steer));
         assert_eq!(paused.load(Ordering::SeqCst), 1);
         assert!(!pause_all_foreground(&reg, BackgroundReason::Steer));

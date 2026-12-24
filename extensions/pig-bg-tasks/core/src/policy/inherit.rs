@@ -45,7 +45,11 @@ fn lock() -> std::sync::MutexGuard<'static, Option<Inherited>> {
 
 /// Install the mirrored policy (called once at `session_start`, child side).
 pub fn set(parent: String, mode: Mode, extras: Vec<String>) {
-    *lock() = Some(Inherited { parent, mode, extras });
+    *lock() = Some(Inherited {
+        parent,
+        mode,
+        extras,
+    });
 }
 
 /// The mirrored policy, if this session is a child with a reachable parent.
@@ -142,7 +146,10 @@ mod tests {
         let _t = test_lock();
         clear();
         // no mirror: identity (config default + override)
-        assert_eq!(mirror_mode(None, Mode::WorkspaceWrite), Mode::WorkspaceWrite);
+        assert_eq!(
+            mirror_mode(None, Mode::WorkspaceWrite),
+            Mode::WorkspaceWrite
+        );
         assert_eq!(
             mirror_mode(Some(Mode::DangerFullAccess), Mode::Readonly),
             Mode::DangerFullAccess
@@ -162,7 +169,10 @@ mod tests {
             "…whatever the child's config says"
         );
         // a local choice may narrow, never widen
-        assert_eq!(mirror_mode(Some(Mode::Readonly), Mode::DangerFullAccess), Mode::Readonly);
+        assert_eq!(
+            mirror_mode(Some(Mode::Readonly), Mode::DangerFullAccess),
+            Mode::Readonly
+        );
         assert_eq!(
             mirror_mode(Some(Mode::DangerFullAccess), Mode::DangerFullAccess),
             Mode::WorkspaceWrite,
@@ -173,7 +183,10 @@ mod tests {
         assert_eq!(floor(Mode::Readonly), Mode::Readonly);
 
         clear();
-        assert_eq!(mirror_mode(None, Mode::DangerFullAccess), Mode::DangerFullAccess);
+        assert_eq!(
+            mirror_mode(None, Mode::DangerFullAccess),
+            Mode::DangerFullAccess
+        );
         assert_eq!(floor(Mode::DangerFullAccess), Mode::DangerFullAccess);
     }
 
@@ -229,16 +242,27 @@ mod tests {
         // nothing mirrored ⇒ nothing to move (fail-closed)
         assert!(!apply_update("parent-1", &pushed("read-only", &[])));
 
-        set("parent-1".into(), Mode::WorkspaceWrite, vec!["C:\\old".into()]);
+        set(
+            "parent-1".into(),
+            Mode::WorkspaceWrite,
+            vec!["C:\\old".into()],
+        );
         // the parent narrows ⇒ the child's baseline narrows (roots too)
         assert!(apply_update("parent-1", &pushed("read-only", &[])));
         let i = get().expect("mirrored");
         assert_eq!(i.mode, Mode::Readonly);
         assert!(i.extras.is_empty(), "the roots mirror follows the level");
-        assert_eq!(floor(Mode::DangerFullAccess), Mode::Readonly, "the new cap holds");
+        assert_eq!(
+            floor(Mode::DangerFullAccess),
+            Mode::Readonly,
+            "the new cap holds"
+        );
 
         // the parent widens ⇒ the child's baseline widens
-        assert!(apply_update("parent-1", &pushed("danger-full-access", &["C:\\new"])));
+        assert!(apply_update(
+            "parent-1",
+            &pushed("danger-full-access", &["C:\\new"])
+        ));
         let i = get().expect("mirrored");
         assert_eq!(i.mode, Mode::DangerFullAccess);
         assert_eq!(i.extras, vec!["C:\\new".to_string()]);

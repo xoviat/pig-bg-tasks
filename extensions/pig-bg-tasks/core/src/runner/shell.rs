@@ -186,12 +186,19 @@ mod tests {
         set_configured_shell(&exe.to_string_lossy());
         let got = resolve().unwrap();
         assert!(got.replace('\\', "/").ends_with("brush.exe"), "{got}");
-        assert!(!got.contains("\\\\?\\"), "no verbatim prefix in shell paths: {got}");
+        assert!(
+            !got.contains("\\\\?\\"),
+            "no verbatim prefix in shell paths: {got}"
+        );
         // a configured-but-missing path falls through to the next candidate
         // (Go parity: candidates are stat-gated)
         set_configured_shell("C:\\custom\\brush.exe");
         match resolve() {
-            Ok(p) => assert_ne!(p.to_lowercase(), "c:\\custom\\brush.exe", "missing file wins"),
+            Ok(p) => assert_ne!(
+                p.to_lowercase(),
+                "c:\\custom\\brush.exe",
+                "missing file wins"
+            ),
             Err(e) => assert_eq!(e, ERR_SHELL_UNAVAILABLE),
         }
         set_configured_shell("");

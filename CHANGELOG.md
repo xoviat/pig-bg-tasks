@@ -2,9 +2,83 @@
 
 ## [Unreleased]
 
-- **A bash command that no longer fits the Windows command-line limit runs from a script file
-  instead of dying at the platform ceiling** (`core/src/runner/request.rs`, `core/src/runner/proc.rs`,
-  `src/ext/bash.rs`).
+- **Review hardening: serialized busy flips, event-bus lifecycle + shutdown drain, an atomic
+  32-job cap, shared payload scripts with a Linux E2BIG fallback, and unified Linux read-only
+  roots** (`core/src/bg/status.rs`, `core/src/link/*`, `core/src/runner/payload.rs` (new),
+  `core/src/runner/request.rs`, `core/src/bg/registry.rs`, `core/src/bin/pig_wsl_runner.rs`,
+  `src/ext/{bash,events,mod}.rs`, `core/src/bg/{mod,lifecycle}.rs`).
+  1. **A flip can no longer be applied stale or out of order.** `bg::status` now serializes the
+     LIVE registry read, the last-value compare-and-advance and the listener hand-off under ONE
+     notification mutex (a start and an exit notification can no longer interleave into "the
+     older value applied last", which could suppress the next real transition); the listener
+     still runs with panic containment, and a listenerless call still costs one mutex read and
+     remembers nothing. The deprecated link's `push_busy` had the same stale-read-before-WATCH-
+     lock shape and now reads `tasks_busy` **under** the WATCH lock (lock order WATCH → registry;
+     delivery stays a channel hand-off, so a task's start/exit path never waits on a peer).
+     Deterministic interleaving tests pin both (a gated read proves a concurrent flip cannot start
+     its own read, and that frames then arrive busy-then-idle in that order).
+  2. **Event-bus lifecycle is explicit.** A `session_start` reinstall closes the PREVIOUS
+     receive-endpoint handler before the new one registers (the SDK's `Subscription` has no
+     `Drop` — a leaked handler would answer every request twice), a failed registration leaves no
+     handler behind, and `session_shutdown` removes both handlers (flip listener + endpoint).
+     The no-Drop swap goes through one small `Endpoint` seam so the lifecycle is testable at this
+     layer (a counting stand-in asserts close-once, in order, and idempotence).
+  3. **Shutdown actually delivers what it promises — bounded.** `events::uninstall` now drains
+     emissions that are **pending and the one in flight** (the worker claims both under one
+     critical section, so a drain can never observe a false "nothing pending"), and only then
+     releases the session's retained `Context`. The drain is BOUNDED (2 s): a foreign listener
+     that never returns cannot hang `session_shutdown` — past the bound the bus is released
+     anyway (best-effort, traced `event_bus_drain_timeout`/`event_bus_delivery_dropped`). Normal
+     task/request paths still never block on host delivery (`publish` is unchanged). Tests cover
+     the drain, post-uninstall refusal, and the timeout.
+  4. **The running-job cap is 32 and reserved atomically.** `MAX_CONCURRENT_JOBS` 16 → 32
+     (foreground AND background both count, and so does a reservation). The old
+     check-then-act (`assert_job_slot` before convergence/spawn, registration much later) is
+     gone: `Registry::reserve_job_slot` takes the cap check and the reservation in ONE registry
+     critical section, the RAII `JobSlot` rolls the reservation back on every error path
+     (refused convergence, spec refusal, spawn failure) simply by dropping, and
+     `new_running_job_reserved` consumes it atomically with the registration — no window where
+     the count dips or the cap can be overshot, and no spawned process is ever killed to enforce
+     the cap. The error/tool wording now says "Max concurrent jobs (32) … (foreground and
+     background both count)". Tests: cap counting (jobs + reservations + consumption), RAII
+     rollback, and a 48-thread parallel reservation storm that must hand out exactly the free
+     slots.
+  5. **Payload scripts moved into core and hardened** (`runner::payload`, shared by the host
+     extension and the WSL runner): exclusive creation (`create_new` — never truncates a sibling
+     job's file; a taken stem retries on a fresh random name), owner-only `0600` AT CREATION on
+     Unix (no permissive create-then-chmod window), partial-write removal, and stale-script sweeps
+     both at `session_start` and before a new conversion. Sanitized names, the MSYS handshake order, both spawn shapes and the
+     `Spec.cleanup` lifecycle (unlink on failed spawn / at the job's exit) are unchanged.
+  6. **Linux long commands no longer die at `E2BIG`.** A conservative BYTE threshold — the
+     POSIX-quoted joined line crossing 112 KiB (16 KiB headroom under the kernel's 128 KiB
+     `MAX_ARG_STRLEN`; `ARG_MAX` alone is not the per-argument limit) — moves the payload into a
+     script file for **native Linux bare/confined AND the WSL guest's bare/confined** spawns,
+     replacing the Windows-only early return and the guest's independent `bash -c` construction
+     with the one shared `runner::payload::move_payload_into_script`. Confined read-only jobs get
+     an explicit read-only grant for the script file (the guest/host broad-read list does not
+     contain `/tmp`), and the WSL readability filter no longer drops a valid FILE grant (it checks
+     files by opening them; `read_dir` on a file fails with `ENOTDIR`). Threshold boundaries and
+     non-ASCII byte counting are unit-tested; end-to-end over-long jobs cover bare and confined
+     read-only spawns, and a real WSL integration test runs from a guest script in read-only,
+     workspace-write, and danger-full-access modes (confined tests skip with a notice where no mxc
+     backend exists); `$0` stays documented as the script path, diverging from `-c`.
+  7. **Native Linux gets the guest's safer read-only construction.** `Target::Host` on a Linux
+     host now builds `LINUX_GUEST_READONLY_ROOTS` (never `/` — mxc#2039 applies to native
+     Bubblewrap exactly as inside WSL) instead of `readonlyPaths: ["/"]`, and the accessibility
+     filter (drop unreadable/missing roots such as `/root`, keep file grants) is centralized in
+     `request::build_request_for` where the roots exist — the WSL runner's inline copy is gone.
+     Request-shape and filter tests cover both halves.
+  8. **Link framing loses no frame**: `read_line` now retains bytes past the newline (previously
+     a burst of two frames arriving in ONE kernel read parsed as one frame with the second
+     silently discarded — a lost `task-busy` flip suppressed a real transition for that
+     subscriber). A back-to-back two-frame write is now read as two frames.
+  9. **Docs**: README (cap, script fallback on Linux + WSL, lifecycle/drain guarantees, unified
+     read-only roots, test counts) and the stale claims in this file corrected.
+
+- **A bash command that no longer fits the platform's command-line/argument limit runs from a
+  script file instead of dying at the platform ceiling** (`core/src/runner/request.rs`,
+  `core/src/runner/proc.rs`, `src/ext/bash.rs` — the shared implementation now lives in
+  `core/src/runner/payload.rs` and also covers Linux; see the hardening entry above).
   1. **The ceiling is on the JOINED line, on both spawn shapes**: `CreateProcessW` caps one command
      line at 32,767 UTF-16 units (NUL included) — the confined backend widens our quoted line into
      `CreateProcessW` verbatim (mxc `base_container_runner`: `to_wide(&request.script_code)`) and the
@@ -65,10 +139,13 @@
      whatever a foreign listener does. Coalescing is the price: two flips the emitter has not
      reached yet are reported as the state they ended at — a status is a state, not a log. The
      emitter starts lazily on the first publish (exactly one thread, claimed under the lock),
-     contains a panicking delivery (traced) instead of dying, and `session_shutdown` DISARMS the
-     bus after the kill loop so the last flips are still delivered before it goes down.
+     contains a panicking delivery (traced) instead of dying, and `session_shutdown` DRAINS the
+     pending and in-flight emissions (bounded — see the hardening entry above), removes both
+     handlers and releases the retained `Context`.
   4. **The seam lives in core, which stays pig-sdk-free** (it is compiled from source inside WSL):
-     `bg::status` owns the flip rule — read outside every lock, only a change earns a call, a
+     `bg::status` owns the flip rule — ONE notification mutex serializes the live read, the
+     compare-and-advance and the hand-off (see the hardening entry above), only a change earns a
+     call, a
      panicking listener is contained and traced rather than unwound into a task's start/exit path —
      and the registry fires it from the same two sites that fire `link::server::broadcast_busy()`.
      The listener contract is "return promptly" (it runs inline on that path); the extension's

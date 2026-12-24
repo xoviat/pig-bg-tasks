@@ -51,7 +51,7 @@ PIG_HOME=<scratch-home> pig -ne -e "$(pwd)/extensions/pig-bg-tasks" -p   # piped
 
 # plain cargo — run inside the crate:
 cd extensions/pig-bg-tasks
-cargo test                            # 25 tests: 10 unit + 14 smoke + 1 Go-client (3 wsl tests self-ignore) — the engine's 160 unit tests live in core/
+cargo test                            # 33 tests: 18 unit + 14 smoke + 1 Go-client (4 wsl tests self-ignore) — the engine's 178 unit tests live in core/
 cargo clippy --all-targets -- -D warnings   # clippy gate: warnings are errors (both crates)
 cargo check --target x86_64-unknown-linux-gnu --all-targets   # Unix compile gate (rustup target add first)
 ```
@@ -76,7 +76,7 @@ Rules that are easy to get wrong:
 
 | tool | notes |
 |---|---|
-| `bash` | composed: sandbox params (`sandbox_permissions`, `justification`) + bg params (`run_in_background`, `timeout`, `description`) + `run_in_wsl` (Windows: run inside WSL under the same mode). Denial-first escalation. 2 s quick-completion window (then live streaming); timeout auto-background (default 45 s) is **interactive-only** — in print/RPC the command runs out. A **foreground timeout above 5 min (300 s) is refused** (fail-closed, before the denial ledger) — long runs must use `run_in_background=true`. |
+| `bash` | composed: sandbox params (`sandbox_permissions`, `justification`) + bg params (`run_in_background`, `timeout`, `description`) + `run_in_wsl` (Windows: run inside WSL under the same mode). Denial-first escalation. 2 s quick-completion window (then live streaming); timeout auto-background (default 45 s) is **interactive-only** — in print/RPC the command runs out. A **foreground timeout above 5 min (300 s) is refused** (fail-closed, before the denial ledger) — long runs must use `run_in_background=true`. **32 concurrent jobs** (foreground and background both count; the slot is reserved atomically before the spawn) — a call past the cap is refused until one frees. |
 | `bg_list` | running first, then recent terminal (lazy eviction of notified jobs). |
 | `bg_output` | meta + last 32 KiB + log path; latches the completion notification. |
 | `bg_stop` | Job-object terminate (whole tree) + bounded wait; latches silently first, returns real outcome. |
@@ -106,12 +106,18 @@ confined child writes its own log). Bare spawns are fd-direct (kernel moves the 
 mxc spawns pump piped stdout/stderr into the same log. On a **Windows Git Bash** job that stderr
 pump also carries the pre-start handshake described below, so a transient MSYS `0xC0000142`
 startup failure is retried instead of failing the job. **A command that no longer fits the
-Windows command-line ceiling** (32,767 UTF-16 units for `CreateProcess`, measured on the joined,
-quoted line) is written to `%TEMP%\pi-bg-tasks\scripts\<taskId>.sh` and run as `bash <file>`
-instead of `bash -c <payload>` — only the payload is over-long, so the rest of the spawn (shell,
-handshake, request, env) is unchanged. The file is unlinked when its job exits (or when the spawn
-fails), and a leftover is swept with the logs after 24 h. Cap 64 MiB with auto-kill; `session_start`
-sweeps logs older than 24 h; `session_shutdown` silently kills everything (Job objects guarantee no
+platform's single-argument ceiling** — the Windows command line (32,767 UTF-16 units for
+`CreateProcess`, measured on the joined, quoted line) or Linux's `MAX_ARG_STRLEN` (128 KiB per
+`execve` argument, measured in bytes after POSIX quoting — native Linux jobs *and* the WSL guest's
+`bash -c` payload) — is written to `%TEMP%\pi-bg-tasks\scripts\<taskId>.sh` (the guest's own temp
+dir for a `wsl` job) and run as `bash <file>` instead of `bash -c <payload>` — only the payload is
+over-long, so the rest of the spawn (shell, handshake, request, env) is unchanged, and `$0` is the
+script path rather than `bash`. The file is created **exclusively** (never truncates another job's
+script), owner-only (`0600`) on Unix, unlinked when its job exits (or when the spawn fails); a
+leftover is swept with the logs after 24 h. A confined **read-only** job gets an explicit
+read-only grant for that one file (on Linux `/tmp` is not in the broad-read list). Cap 64 MiB with
+auto-kill; `session_start` sweeps logs and stale payload scripts older than 24 h; `session_shutdown`
+silently kills everything (Job objects guarantee no
 orphans, even on hard extension death).
 
 ## Status event bus
@@ -150,9 +156,13 @@ task's start/exit path, `session_start` and the request handler therefore cost a
 whatever a foreign listener does. Coalescing is the price: two flips the emitter has not reached yet
 are reported as the state they ended at — a status is a state, not a log, so the newest value is the
 truthful answer either way. Emissions still never fail the caller: a bus error is traced as
-`event_bus_emit_failed` (the `dbg::trace` contract). Wiring: `session_start` arms the bus and
-registers the receive endpoint and the flip listener; `session_shutdown` disarms it after the
-running tasks are killed, so their last flips are still delivered before it goes down.
+`event_bus_emit_failed` (the `dbg::trace` contract). Wiring: `session_start` arms the bus,
+registers the receive endpoint (closing a previous session's handler first — a reinstall never
+leaves two answering) and the flip listener; `session_shutdown` removes **both** handlers, then
+**drains** the emissions that are pending *and* the one already in flight (bounded at 2 s — a
+listener that never returns cannot hang shutdown; past the bound delivery is best-effort and
+traced), and only then releases the session's retained `Context`. Flips and requests never block
+on host delivery.
 
 > **Deprecated:** the link's `op:"watch-tasks"` (see *Delegated children* below) is superseded by
 > this bus. It keeps serving every existing subscriber unchanged, and its ack now carries
@@ -165,8 +175,8 @@ running tasks are killed, so their last flips are still delivered before it goes
 
 | mode | file effects (mxc per-spawn policy) |
 |---|---|
-| `read-only` | zero writable roots: writes denied everywhere (workspace, temp dir included); the system root (`C:\` / `/`) readable |
-| `workspace-write` (default) | workspace + host temp dir (`%TEMP%` / `$TMPDIR`) + default home dirs (`~/go`, `~/.cargo`, `~/.rustup`, plus `~/AppData/Local/Packages` on Windows) + `extraWritableDirs` writable; system root read-only; everything else denied on write |
+| `read-only` | zero writable roots: writes denied everywhere (workspace, temp dir included); broad reads — the system root (`C:\` on Windows, `/` on macOS) or the explicit broad-read list on Linux (never `/`, mxc#2039), narrowed to roots the user can really read |
+| `workspace-write` (default) | workspace + host temp dir (`%TEMP%` / `$TMPDIR`) + default home dirs (`~/go`, `~/.cargo`, `~/.rustup`, plus `~/AppData/Local/Packages` on Windows) + `extraWritableDirs` writable; the broad read roots read-only; everything else denied on write |
 | `danger-full-access` | bare spawn (explicit escape hatch) — `runner: bypassed`, OS permissions only |
 
 Mode switching is **`/sandbox [mode]`**: with no args it shows the mode, the writable set, resolved
@@ -179,9 +189,14 @@ Each confined spawn builds its own `ContainerRequest` (`runner::request::build_r
 `mxc_sdk::v1::spawn`) and starts a **fresh mxc container** — ProcessContainer on Windows,
 Bubblewrap on Linux, Seatbelt on macOS; there is no long-lived sandbox:
 
-1. **Filesystem**: `readwrite_paths` = the converged write roots, `readonly_paths` = the system
-   root (`C:\` on Windows, `/` on Unix), `denied` empty, `clear_policy_on_exit`.
-2. **Network**: egress + ingress + host loopback allowed (posture: no network isolation).
+1. **Filesystem**: `readwrite_paths` = the converged write roots, `readonly_paths` = the broad
+   read roots — the system root on Windows/macOS (`C:\` / `/`), and on **Linux** the explicit
+   broad-read list shared with a Linux guest (`LINUX_GUEST_READONLY_ROOTS`, never `/` — a root
+   mount would cover the sandbox's writable `/dev`, mxc#2039) — each kept only if the invoking
+   user can really read it (missing/unreadable roots are dropped; a file grant is checked by
+   opening it), `denied` empty, `clear_policy_on_exit`.
+2. **Network**: egress allowed everywhere; ingress + host loopback allowed on Windows/macOS and
+   denied on Linux (Bubblewrap's supported posture). There is no outbound network isolation.
 3. **UI**: `disable=false` — no UI restriction (Windows console init needs win32k; a no-op
    elsewhere).
 4. **Environment**: inherits the default env, plus `LC_ALL` emptied / `LC_MESSAGES=C` (stable denial
@@ -240,11 +255,20 @@ spawns `wsl.exe … sh <bootstrap>` **bare**, and the bootstrap is job setup, no
      `$HOME/go` when present — the host's `default_extra_writable_dirs()` can only name *Windows*
      home paths, and without these `cargo install/check/build` hits a read-only `$HOME`.
    - **The guest's read-only roots are an explicit broad-read list, never `/`**
-     (`runner::request::LINUX_GUEST_READONLY_ROOTS`): a `readonlyPaths: ["/"]` entry is emitted
+     (`runner::request::LINUX_GUEST_READONLY_ROOTS` — the same construction a **native Linux
+     host** now uses): a `readonlyPaths: ["/"]` entry is emitted
      after mxc's standard virtual filesystems and covers the sandbox's writable `/dev`, breaking
-     every `2>/dev/null` with `Permission denied` (microsoft/mxc#2039). The runner then drops
-     entries the invoking user cannot read (`/root` under mode 700) or that this distro lacks —
-     mxc refuses a grant it cannot delegate — narrowing fail-safe to what is really readable.
+     every `2>/dev/null` with `Permission denied` (microsoft/mxc#2039). The request builder then
+     drops entries the invoking user cannot read (`/root` under mode 700) or that this distro
+     lacks — mxc refuses a grant it cannot delegate — and checks a FILE grant by opening it (a
+     `read_dir` on a file would drop a valid payload-script grant), narrowing fail-safe to what is
+     really readable.
+   - **Over-long commands move into a payload script inside the distro** before the spawn (the
+     same shared fallback native jobs use): past a conservative byte threshold below the kernel's
+     128 KiB `MAX_ARG_STRLEN`, `bash -c <payload>` would die with `E2BIG`, so the payload is written
+     to the guest's temp dir and the spawn becomes `bash <file>`; a read-only job gets an explicit
+     read-only grant for that file (`/tmp` is not in the list), and `Spec.cleanup` unlinks it with
+     the job.
 
 The setup phase is unconfined **by design** (it must install a toolchain), and every line of it
 lands in the job log — `bg_output` streams it while the first build runs. Auto-background, the

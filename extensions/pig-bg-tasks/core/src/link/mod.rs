@@ -64,7 +64,7 @@ pub(crate) mod test_mu {
     }
 }
 
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -214,32 +214,13 @@ pub fn fits(p: &Path) -> bool {
     p.to_string_lossy().len() < MAX_ENDPOINT_BYTES
 }
 
-/// Read one `\n`-terminated frame (bounded, `\r` tolerated).
+/// Read one `\n`-terminated frame (bounded, `\r` tolerated). Bytes that
+/// arrive past the newline are retained by [`Stream::read_line`] for the
+/// next call: two frames written back-to-back (two flips in quick
+/// succession) parse as two frames — the old one-shot read silently
+/// discarded the second.
 pub fn read_line(s: &mut Stream) -> io::Result<String> {
-    let mut buf: Vec<u8> = Vec::with_capacity(256);
-    let mut chunk = [0u8; 4096];
-    loop {
-        let n = s.read(&mut chunk)?;
-        if n == 0 {
-            if buf.is_empty() {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "peer closed the link"));
-            }
-            break;
-        }
-        buf.extend_from_slice(&chunk[..n]);
-        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-            buf.truncate(pos);
-            break;
-        }
-        if buf.len() > MAX_LINE_BYTES {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "link frame too large"));
-        }
-    }
-    while buf.last() == Some(&b'\r') {
-        buf.pop();
-    }
-    String::from_utf8(buf)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "link frame is not UTF-8"))
+    s.read_line()
 }
 
 /// Write one `\n`-terminated frame.
@@ -317,12 +298,25 @@ impl Policy {
     pub fn from_value(v: &serde_json::Value) -> Option<Policy> {
         Some(Policy {
             mode: v.get("mode")?.as_str()?.to_string(),
-            workspace: v.get("workspace").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-            temp: v.get("temp").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            workspace: v
+                .get("workspace")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            temp: v
+                .get("temp")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
             extras: v
                 .get("extras")
                 .and_then(|x| x.as_array())
-                .map(|a| a.iter().filter_map(|e| e.as_str()).map(String::from).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|e| e.as_str())
+                        .map(String::from)
+                        .collect()
+                })
                 .unwrap_or_default(),
         })
     }
@@ -370,11 +364,27 @@ impl Ask {
         }
         Some(Ask {
             uuid,
-            mode: v.get("mode").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            mode: v
+                .get("mode")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
             summary: one_line(v.get("summary").and_then(|x| x.as_str()).unwrap_or("")),
-            justification: one_line(v.get("justification").and_then(|x| x.as_str()).unwrap_or("")),
-            title: v.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-            child_session: v.get("childSession").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            justification: one_line(
+                v.get("justification")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or(""),
+            ),
+            title: v
+                .get("title")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            child_session: v
+                .get("childSession")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
             child_pid: v.get("childPid").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
             started_at_ms: v.get("startedAt").and_then(|x| x.as_u64()).unwrap_or(0),
         })
@@ -461,8 +471,14 @@ mod tests {
         assert!(fits(&long), "{long:?}");
         assert_ne!(long, a, "the fallback is a different name");
         let long_name = long.file_name().unwrap().to_string_lossy();
-        assert!(long_name.starts_with('p') && long_name.ends_with(".sock"), "{long_name}");
-        assert!(!long_name.contains('x'), "hashed, not the raw id: {long_name}");
+        assert!(
+            long_name.starts_with('p') && long_name.ends_with(".sock"),
+            "{long_name}"
+        );
+        assert!(
+            !long_name.contains('x'),
+            "hashed, not the raw id: {long_name}"
+        );
         assert_eq!(long, endpoint(&"x".repeat(200)), "still deterministic");
     }
 
@@ -478,13 +494,19 @@ mod tests {
         // sha256(id) hex, first 16 chars — must NOT be our name
         use sha2::{Digest, Sha256};
         let unsalted = hex_encode(&Sha256::digest(id.as_bytes()));
-        assert!(!name.contains(&unsalted[..16]), "{name} leaks the unsalted hash");
+        assert!(
+            !name.contains(&unsalted[..16]),
+            "{name} leaks the unsalted hash"
+        );
         // and our own derivation is the salted one, stable across calls
         let mut h = Sha256::new();
         h.update(ENDPOINT_SALT);
         h.update(id.as_bytes());
         let salted = hex_encode(h.finalize().as_ref());
-        assert!(name.contains(&salted[..16]), "{name} must carry the salted hash");
+        assert!(
+            name.contains(&salted[..16]),
+            "{name} must carry the salted hash"
+        );
         assert_eq!(ours, endpoint(&id), "both ends derive it identically");
     }
 
@@ -501,7 +523,10 @@ mod tests {
         let dir = Path::new(&dir_s);
         let id = "018f2c3d-4e5b-7a8b-9c0d-1e2f3a4b5c6d"; // uuidv7, 36 chars
         let readable = dir.join(format!("pig-sandbox-{id}.sock"));
-        assert!(!fits(&readable), "the readable name must overflow: {readable:?}");
+        assert!(
+            !fits(&readable),
+            "the readable name must overflow: {readable:?}"
+        );
         let p = endpoint_in(dir, id);
         assert!(fits(&p), "{p:?}");
         let name = p.file_name().unwrap().to_string_lossy();
@@ -519,7 +544,11 @@ mod tests {
         let dir = Path::new(&dir_s);
         let p = endpoint_in(dir, "sess-1");
         assert!(!fits(&p), "{p:?}");
-        assert_eq!(p, endpoint_in(dir, "sess-1"), "refused the same way both sides");
+        assert_eq!(
+            p,
+            endpoint_in(dir, "sess-1"),
+            "refused the same way both sides"
+        );
     }
 
     #[test]
@@ -580,13 +609,20 @@ mod tests {
         t.0.write_all(b"abc\r\n").unwrap();
         t.0.flush().unwrap();
         assert_eq!(read_line(&mut t.1).unwrap(), "abc");
+        // Two frames in one write (and normally one kernel read) must not
+        // discard everything after the first newline.
+        t.0.write_all(b"{\"v\":2}\n{\"v\":3}\n").unwrap();
+        t.0.flush().unwrap();
+        assert_eq!(read_line(&mut t.1).unwrap(), "{\"v\":2}");
+        assert_eq!(read_line(&mut t.1).unwrap(), "{\"v\":3}");
     }
 
     /// A connected pair (unix socketpair semantics via a bound socket).
     fn temp_stream() -> (Stream, Stream) {
         let path = std::env::temp_dir().join(format!("pig-link-frame-{}.sock", std::process::id()));
         let l = Listener::bind(&path).expect("bind frame fixture");
-        let client = std::thread::spawn(move || Stream::connect(&path).expect("connect frame fixture"));
+        let client =
+            std::thread::spawn(move || Stream::connect(&path).expect("connect frame fixture"));
         let server = l.accept().expect("accept frame fixture");
         (client.join().expect("client thread"), server)
     }

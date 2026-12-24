@@ -32,7 +32,9 @@ pub const HUNG_INSTRUCTION: &str =
 
 /// Escape element text.
 pub fn escape_xml(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 /// Collapse whitespace runs to single spaces.
@@ -63,7 +65,9 @@ pub fn describe_job(job: &Job) -> String {
 pub fn completion_summary(job: &Job) -> String {
     let desc = describe_job(job);
     if job.stop_reason() == "output_limit" {
-        return format!("Background command \"{desc}\" was stopped: output exceeded the size limit");
+        return format!(
+            "Background command \"{desc}\" was stopped: output exceeded the size limit"
+        );
     }
     match job.status() {
         JobStatus::Killed | JobStatus::TimedOut => {
@@ -286,9 +290,17 @@ mod tests {
     fn xml_escaping_and_oneline() {
         assert_eq!(escape_xml("a<b>&c"), "a&lt;b&gt;&amp;c");
         assert_eq!(one_line("  a\t b\n c  "), "a b c");
-        assert_eq!(describe_job(&job_with(&Registry::new(), "bash-x", "ls -la")), "ls -la");
+        assert_eq!(
+            describe_job(&job_with(&Registry::new(), "bash-x", "ls -la")),
+            "ls -la"
+        );
         let long = "x".repeat(200);
-        assert_eq!(describe_job(&job_with(&Registry::new(), "bash-x", &long)).chars().count(), 81);
+        assert_eq!(
+            describe_job(&job_with(&Registry::new(), "bash-x", &long))
+                .chars()
+                .count(),
+            81
+        );
     }
 
     #[test]
@@ -296,7 +308,10 @@ mod tests {
         let reg = Registry::new();
         let j = job_with(&reg, "bash-s", "make");
         j.mark_terminal(crate::bg::registry::JobStatus::Completed, Some(0));
-        assert_eq!(completion_summary(&j), "Background command \"make\" completed");
+        assert_eq!(
+            completion_summary(&j),
+            "Background command \"make\" completed"
+        );
         let j = job_with(&reg, "bash-s2", "make");
         j.mark_terminal(crate::bg::registry::JobStatus::Completed, Some(2));
         assert_eq!(
@@ -311,7 +326,10 @@ mod tests {
         );
         let j = job_with(&reg, "bash-s4", "make");
         j.mark_terminal(crate::bg::registry::JobStatus::Killed, None);
-        assert_eq!(completion_summary(&j), "Background command \"make\" was stopped");
+        assert_eq!(
+            completion_summary(&j),
+            "Background command \"make\" was stopped"
+        );
         let j = job_with(&reg, "bash-s5", "make");
         j.mark_terminal(crate::bg::registry::JobStatus::Failed, Some(1));
         j.set_stop_reason("output_limit");
@@ -333,7 +351,10 @@ mod tests {
         assert!(xml.contains("<exit_code>0</exit_code>"));
         assert!(xml.contains("<command>echo &lt;hi&gt; &amp; bye</command>"));
         assert!(xml.contains("<summary>"));
-        assert!(!xml.contains("<tail_preview>"), "no output yet → no preview");
+        assert!(
+            !xml.contains("<tail_preview>"),
+            "no output yet → no preview"
+        );
         assert!(xml.ends_with("</task-notification>"));
     }
 
@@ -415,7 +436,10 @@ mod tests {
         let fg = reg.new_running_job("bash-hg2", "make", None, "/tmp/n.log", "tc", "", false);
         assert!(!send_hung_notification(&reg, &fg));
         assert_eq!(port.send_count(), 0);
-        assert!(!launched.hung_notified() && !fg.hung_notified(), "no latch burned");
+        assert!(
+            !launched.hung_notified() && !fg.hung_notified(),
+            "no latch burned"
+        );
     }
 
     #[test]
@@ -424,7 +448,10 @@ mod tests {
         let port = Arc::new(MockPort::new());
         reg.set_notifier(port.clone() as Arc<dyn SdkPort>);
         let j = promoted_job(&reg, "bash-hg3");
-        assert!(send_hung_notification(&reg, &j), "promoted + running → send");
+        assert!(
+            send_hung_notification(&reg, &j),
+            "promoted + running → send"
+        );
         assert_eq!(port.send_count(), 1);
         {
             let sent = crate::bg::glock(&port.sent);
@@ -463,7 +490,10 @@ mod tests {
         reg.set_notifier(port.clone() as Arc<dyn SdkPort>);
         let j = promoted_job(&reg, "bash-hg4");
         j.mark_terminal(crate::bg::registry::JobStatus::Killed, None);
-        assert!(!send_hung_notification(&reg, &j), "finished before the check");
+        assert!(
+            !send_hung_notification(&reg, &j),
+            "finished before the check"
+        );
         assert!(!j.hung_notified(), "no latch burned on an ineligible job");
         assert!(!j.notified(), "completion latch untouched");
         assert_eq!(port.send_count(), 0);

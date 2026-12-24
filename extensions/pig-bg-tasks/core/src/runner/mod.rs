@@ -4,10 +4,13 @@
 //! - [`request`]: `ContainerRequest` build from the converged policy
 //!   (filesystem grants, network posture, UI, env, cwd, command-line
 //!   quoting);
-//! - [`proc`]: one spawn — confined through `mxc_sdk::v1::spawn`, bare
+//! - [`proc`] : one spawn — confined through `mxc_sdk::v1::spawn`, bare
 //!   (`danger-full-access`) through `std::process` + a tree-kill handle
 //!   (KILL_ON_JOB_CLOSE job object on Windows, process group on Unix) —
 //!   implementing [`crate::bg::Handle`];
+//! - [`payload`]: long-command payload scripts (the shared
+//!   `bash <file>` fallback past the Windows/Linux command-line
+//!   ceilings, `Spec.cleanup` ownership, the read-only grant);
 //! - [`creds`]: `GH_TOKEN` pass-through for workspace-write spawns (the
 //!   gh-CLI fix — wincred is blocked in-container);
 //! - [`converge`]: the epoch engine — one background
@@ -15,6 +18,7 @@
 
 pub mod converge;
 pub mod creds;
+pub mod payload;
 pub mod proc;
 pub mod request;
 pub mod shell;
@@ -110,12 +114,21 @@ fn chain_verdict() -> Selected {
     // (macOS) — and if the host lacks the backend (e.g. `bwrap` off PATH) the
     // spawn fails with the backend's real cause, fail-closed.
     if shell::resolve().is_err() {
-        return Selected { kind: Kind::Unavailable, enforcement: Enforcement::Full };
+        return Selected {
+            kind: Kind::Unavailable,
+            enforcement: Enforcement::Full,
+        };
     }
     if cfg!(windows) {
-        Selected { kind: Kind::WindowsAcl, enforcement: Enforcement::Partial }
+        Selected {
+            kind: Kind::WindowsAcl,
+            enforcement: Enforcement::Partial,
+        }
     } else {
-        Selected { kind: Kind::Posix, enforcement: Enforcement::Partial }
+        Selected {
+            kind: Kind::Posix,
+            enforcement: Enforcement::Partial,
+        }
     }
 }
 
@@ -143,7 +156,11 @@ pub fn describe(sel: Selected, effective: Mode) -> String {
         return "unavailable (fail-closed: confined commands will be refused; no usable runner on this host)"
             .to_string();
     }
-    format!("{} ({} enforcement)", sel.kind.as_str(), sel.enforcement.as_str())
+    format!(
+        "{} ({} enforcement)",
+        sel.kind.as_str(),
+        sel.enforcement.as_str()
+    )
 }
 
 #[cfg(test)]
@@ -152,19 +169,37 @@ mod tests {
 
     #[test]
     fn describe_lines_match_go() {
-        let sel = Selected { kind: Kind::WindowsAcl, enforcement: Enforcement::Partial };
-        assert_eq!(describe(sel, Mode::Readonly), "windows-acl (partial enforcement)");
-        assert_eq!(describe(sel, Mode::DangerFullAccess), "bypassed (danger-full-access)");
-        let down = Selected { kind: Kind::Unavailable, enforcement: Enforcement::Full };
+        let sel = Selected {
+            kind: Kind::WindowsAcl,
+            enforcement: Enforcement::Partial,
+        };
+        assert_eq!(
+            describe(sel, Mode::Readonly),
+            "windows-acl (partial enforcement)"
+        );
+        assert_eq!(
+            describe(sel, Mode::DangerFullAccess),
+            "bypassed (danger-full-access)"
+        );
+        let down = Selected {
+            kind: Kind::Unavailable,
+            enforcement: Enforcement::Full,
+        };
         assert!(describe(down, Mode::WorkspaceWrite).starts_with("unavailable (fail-closed"));
         assert!(describe(down, Mode::DangerFullAccess) == "bypassed (danger-full-access)");
     }
 
     #[test]
     fn err_unavailable_wording() {
-        let e = ErrUnavailable { detail: String::new() };
-        assert!(e.to_string().starts_with("SANDBOX_UNAVAILABLE: no usable sandbox runner"));
-        let e = ErrUnavailable { detail: "shell missing".into() };
+        let e = ErrUnavailable {
+            detail: String::new(),
+        };
+        assert!(e
+            .to_string()
+            .starts_with("SANDBOX_UNAVAILABLE: no usable sandbox runner"));
+        let e = ErrUnavailable {
+            detail: "shell missing".into(),
+        };
         assert_eq!(
             e.to_string(),
             "SANDBOX_UNAVAILABLE: sandbox runner failed before the command ran: shell missing"

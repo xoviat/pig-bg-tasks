@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pig_bg_tasks::bg::registry::{JobStatus, Registry};
-use pig_bg_tasks::link::Policy;
 use pig_bg_tasks::link::server::{self, ServerOpts};
+use pig_bg_tasks::link::Policy;
 
 /// The generated client: subscribe, print the ack, print every event, and
 /// exit 0 the moment the link closes the connection (exit 1 on a timeout
@@ -143,11 +143,7 @@ fn go_dir() -> std::path::PathBuf {
 
 /// The next line the Go client printed, with its stderr as context when
 /// it says nothing at all (a compile error, a refused dial, a hang).
-fn next_line(
-    rx: &mpsc::Receiver<String>,
-    stderr: &Arc<Mutex<String>>,
-    secs: u64,
-) -> String {
+fn next_line(rx: &mpsc::Receiver<String>, stderr: &Arc<Mutex<String>>, secs: u64) -> String {
     match rx.recv_timeout(Duration::from_secs(secs)) {
         Ok(line) => line,
         Err(e) => panic!(
@@ -158,7 +154,11 @@ fn next_line(
 }
 
 /// Bounded wait for the Go client's exit (it must not be left running).
-fn wait_for_exit(child: &mut Child, stderr: &Arc<Mutex<String>>, secs: u64) -> std::process::ExitStatus {
+fn wait_for_exit(
+    child: &mut Child,
+    stderr: &Arc<Mutex<String>>,
+    secs: u64,
+) -> std::process::ExitStatus {
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
         match child.try_wait().expect("try_wait") {
@@ -251,7 +251,9 @@ fn go_client_receives_busy_notifications() {
 
     // 2. A task starts → the registry flips the link to busy.
     let reg = Registry::shared();
-    let job = reg.new_running_job(
+    let slot = reg.reserve_job_slot().expect("fixture job slot");
+    let job = reg.new_running_job_reserved(
+        slot,
         "bash-gowatch",
         "sleep 1",
         None,

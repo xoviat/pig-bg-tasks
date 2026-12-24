@@ -239,7 +239,9 @@ pub struct ForegroundSlot {
 
 impl ForegroundSlot {
     pub fn new<F: Fn(BackgroundReason) + Send + Sync + 'static>(f: F) -> Self {
-        ForegroundSlot { request_pause: Box::new(f) }
+        ForegroundSlot {
+            request_pause: Box::new(f),
+        }
     }
 }
 
@@ -251,6 +253,12 @@ struct RegInner {
     failed_count: u32,
     killed_count: u32,
     total_started: u32,
+    /// Slots reserved by [`Registry::reserve_job_slot`] and not yet
+    /// consumed by [`Registry::new_running_job_reserved`]: a job that has
+    /// reserved but not yet registered (convergence, spec build, spawn)
+    /// counts against the cap exactly like a running one, and the
+    /// reservation is rolled back when the guard drops.
+    reserved: usize,
     non_interactive: bool,
     notifier: Option<Arc<dyn SdkPort>>,
 }
@@ -268,6 +276,28 @@ pub struct Registry {
     inner: Arc<Mutex<RegInner>>,
 }
 
+/// A reserved running-job slot — the RAII half of
+/// [`Registry::reserve_job_slot`]. Dropping it without registering a job
+/// rolls the reservation back (every error path between "slot taken" and
+/// "job spawned" releases the cap slot automatically); handing it to
+/// [`Registry::new_running_job_reserved`] consumes it atomically with
+/// the registration.
+pub struct JobSlot {
+    reg: Registry,
+    /// Cleared under the registry lock when the slot becomes a job — only
+    /// then does the drop stop rolling back.
+    live: bool,
+}
+
+impl Drop for JobSlot {
+    fn drop(&mut self) {
+        if self.live {
+            let mut g = self.reg.lock();
+            g.reserved = g.reserved.saturating_sub(1);
+        }
+    }
+}
+
 impl Registry {
     pub fn new() -> Self {
         Registry {
@@ -279,6 +309,7 @@ impl Registry {
                 failed_count: 0,
                 killed_count: 0,
                 total_started: 0,
+                reserved: 0,
                 non_interactive: false,
                 notifier: None,
             })),
@@ -344,7 +375,11 @@ impl Registry {
         }
     }
 
-    /// Build and register a fresh running job.
+    /// Build and register a fresh running job without cap accounting.
+    /// Test-only: production paths must reserve first and register through
+    /// [`Self::new_running_job_reserved`], so a new caller cannot
+    /// accidentally bypass the 32-job invariant.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn new_running_job(
         &self,
@@ -356,8 +391,75 @@ impl Registry {
         name: &str,
         backgrounded: bool,
     ) -> Arc<Job> {
+        let job = Self::make_job(
+            id,
+            command,
+            handle,
+            log_path,
+            tool_call_id,
+            name,
+            backgrounded,
+        );
+        self.lock().jobs.insert(job.id.clone(), job.clone());
+        self.announce_started();
+        job
+    }
+
+    /// [`Self::new_running_job`] for a caller holding a reservation: the
+    /// reservation leaves AND the job enters the map in ONE registry
+    /// critical section, so the count never dips (nobody can slip past
+    /// the cap through the gap, and nobody sees a phantom free slot). The
+    /// slot's drop-rollback is disarmed under that same lock — from here
+    /// the JOB is the count.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_running_job_reserved(
+        &self,
+        mut slot: JobSlot,
+        id: &str,
+        command: &str,
+        handle: Option<Arc<dyn Handle>>,
+        log_path: &str,
+        tool_call_id: &str,
+        name: &str,
+        backgrounded: bool,
+    ) -> Arc<Job> {
+        let job = Self::make_job(
+            id,
+            command,
+            handle,
+            log_path,
+            tool_call_id,
+            name,
+            backgrounded,
+        );
+        {
+            let mut g = self.lock();
+            debug_assert!(
+                Arc::ptr_eq(&slot.reg.inner, &self.inner),
+                "job slot reserved on a different registry"
+            );
+            slot.live = false; // consumed HERE — the drop no longer rolls back
+            g.reserved = g.reserved.saturating_sub(1);
+            g.jobs.insert(job.id.clone(), job.clone());
+        }
+        self.announce_started();
+        job
+    }
+
+    /// Build the job value (no registration — the caller's critical
+    /// section does that, with or without a reservation).
+    #[allow(clippy::too_many_arguments)]
+    fn make_job(
+        id: &str,
+        command: &str,
+        handle: Option<Arc<dyn Handle>>,
+        log_path: &str,
+        tool_call_id: &str,
+        name: &str,
+        backgrounded: bool,
+    ) -> Arc<Job> {
         let pid = handle.as_ref().map(|h| h.pid()).unwrap_or(0);
-        let job = Arc::new(Job {
+        Arc::new(Job {
             id: id.to_string(),
             name: name.to_string(),
             command: command.to_string(),
@@ -377,26 +479,44 @@ impl Registry {
             }),
             done: Mutex::new(false),
             done_cv: Condvar::new(),
-        });
-        {
-            let mut g = self.lock();
-            g.jobs.insert(id.to_string(), job.clone());
-        }
-        // A task just started: this session may be busy now — the link's
-        // `watch-tasks` subscribers hear about it (a no-op without a link
-        // or a subscriber), and so does the event-bus listener (a no-op
-        // without one). The registry guard above is released first: the
-        // busy-state read takes one (lock order: registry → job state).
-        crate::link::server::broadcast_busy();
-        crate::bg::status::notify();
-        job
+        })
     }
 
-    /// The 16-running cap.
-    pub fn at_concurrency_limit(&self) -> bool {
-        let g = self.lock();
-        let n = g.jobs.values().filter(|j| !j.is_terminal()).count();
-        n >= MAX_CONCURRENT_JOBS
+    /// A task just started: this session may be busy now — the link's
+    /// `watch-tasks` subscribers hear about it (a no-op without a link
+    /// or a subscriber), and so does the event-bus listener (a no-op
+    /// without one). Called with the registry guard already released: the
+    /// busy-state read takes one (lock order: registry → job state).
+    fn announce_started(&self) {
+        crate::link::server::broadcast_busy();
+        crate::bg::status::notify();
+    }
+
+    /// Atomically take one running-job slot: the cap check and the
+    /// reservation happen under the registry lock, so two concurrent
+    /// callers can never both pass a stale check (the old
+    /// check-then-act). The guard releases the reservation on EVERY path
+    /// that does not hand it to [`Self::new_running_job_reserved`] — a
+    /// refused convergence, a spec that will not build, a spawn error —
+    /// simply by dropping, and the consumption happens atomically with
+    /// the registration. Foreground AND background jobs both count (both
+    /// register in the map), and so does a reservation itself: a job
+    /// reserved-but-not-yet-spawned already owns its place.
+    pub fn reserve_job_slot(&self) -> Result<JobSlot, String> {
+        let mut g = self.lock();
+        let running = g.jobs.values().filter(|j| !j.is_terminal()).count();
+        if running + g.reserved >= MAX_CONCURRENT_JOBS {
+            return Err(format!(
+                "Max concurrent jobs ({MAX_CONCURRENT_JOBS}) reached (foreground and \
+                 background both count). Stop or wait for existing jobs before starting \
+                 new ones."
+            ));
+        }
+        g.reserved += 1;
+        Ok(JobSlot {
+            reg: self.clone(),
+            live: true,
+        })
     }
 
     /// Promotion only — foreground jobs are not "started" until they move to
@@ -495,7 +615,11 @@ impl Registry {
             .values()
             .filter(|j| !j.is_terminal() && j.is_backgrounded())
             .count() as u32;
-        (running_bg, g.completed_count, g.failed_count + g.killed_count)
+        (
+            running_bg,
+            g.completed_count,
+            g.failed_count + g.killed_count,
+        )
     }
 
     /// Drain every registered foreground slot (used by `/bg` and steering).
@@ -537,7 +661,9 @@ pub fn sweep_stale_logs(now: std::time::SystemTime) -> usize {
             continue;
         }
         let Ok(meta) = e.metadata() else { continue };
-        let Ok(modified) = meta.modified() else { continue };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
         let age = now.duration_since(modified).unwrap_or_default();
         if age.as_secs() > STALE_LOG_MAX_AGE_SECS && std::fs::remove_file(e.path()).is_ok() {
             removed += 1;
@@ -597,16 +723,109 @@ mod tests {
         assert!(r.find_job("bash-r24").is_some());
     }
 
+    /// The cap is 32, it counts reservations exactly like running jobs,
+    /// and consuming a reservation into a job leaves no gap in the count
+    /// (the old check-then-act let two callers both pass a stale check).
     #[test]
-    fn concurrency_limit_at_16() {
+    fn concurrency_cap_counts_jobs_and_reservations() {
         let r = Registry::new();
-        let h: Arc<dyn Handle> = Arc::new(MockHandle::running());
-        for i in 0..(MAX_CONCURRENT_JOBS - 1) {
-            r.new_running_job(&format!("bash-c{i:02}"), "x", Some(h.clone()), "/tmp/x.log", "", "", false);
+        assert_eq!(MAX_CONCURRENT_JOBS, 32);
+        let mut held: Vec<JobSlot> = (0..MAX_CONCURRENT_JOBS)
+            .map(|_| r.reserve_job_slot().expect("within the cap"))
+            .collect();
+        let err = match r.reserve_job_slot() {
+            Ok(_) => panic!("one past the cap must refuse"),
+            Err(e) => e,
+        };
+        assert!(err.contains("(32)"), "{err}");
+        assert!(err.contains("foreground and background"), "{err}");
+
+        // Consuming a reservation into a running job: same count, no dip
+        // (31 reservations + 1 registered job is still the full cap).
+        let slot = held.pop().expect("one to consume");
+        let job =
+            r.new_running_job_reserved(slot, "bash-cap1", "x", None, "/tmp/x.log", "", "", true);
+        assert!(r.reserve_job_slot().is_err(), "31 held + 1 registered = 32");
+
+        // The job finishing frees exactly its slot; so does dropping the
+        // remaining reservations (the rollback every error path takes).
+        job.mark_terminal(JobStatus::Completed, Some(0));
+        let freed = r.reserve_job_slot().expect("a finished job frees its slot");
+        assert!(
+            r.reserve_job_slot().is_err(),
+            "back to 32: 31 held + this one"
+        );
+        drop(held);
+        drop(freed);
+        let all_back: Vec<JobSlot> = (0..MAX_CONCURRENT_JOBS)
+            .map(|_| r.reserve_job_slot().expect("everything rolled back"))
+            .collect();
+        drop(all_back);
+    }
+
+    /// RAII rollback: a reservation released on an error path (a drop)
+    /// frees the cap slot immediately — no manual bookkeeping, no leak.
+    #[test]
+    fn a_dropped_reservation_rolls_back_immediately() {
+        let r = Registry::new();
+        let keep = r.reserve_job_slot().expect("reserved");
+        {
+            let _early_return = r.reserve_job_slot().expect("reserved");
+            // leaves scope here — exactly what every `?`/`return` in the
+            // bash tool does between reserving and spawning
         }
-        assert!(!r.at_concurrency_limit(), "15 running is under the cap");
-        r.new_running_job("bash-c15", "x", Some(h.clone()), "/tmp/x.log", "", "", false);
-        assert!(r.at_concurrency_limit(), "16 running hits the cap");
+        drop(keep);
+        let all: Vec<JobSlot> = (0..MAX_CONCURRENT_JOBS)
+            .map(|_| r.reserve_job_slot().expect("rolled back"))
+            .collect();
+        drop(all);
+        assert!(
+            r.reserve_job_slot().is_ok(),
+            "no reservation leaked through the rollback"
+        );
+    }
+
+    /// PARALLEL reservation + rollback: 48 threads storm 10 free slots
+    /// while 22 are held. Exactly the 10 free slots are handed out (each
+    /// winner keeps its slot), one more is refused, and once every guard
+    /// drops — winners and holders alike — the whole cap is free again.
+    /// No thread can observe a stale count: the check and the increment
+    /// are one critical section.
+    #[test]
+    fn parallel_reservations_never_exceed_the_cap() {
+        use std::sync::mpsc;
+        let r = Registry::new();
+        let held: Vec<JobSlot> = (0..22)
+            .map(|_| r.reserve_job_slot().expect("held"))
+            .collect();
+        let (tx, rx) = mpsc::channel::<JobSlot>();
+        let storm: Vec<_> = (0..48)
+            .map(|_| {
+                let r = r.clone();
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    if let Ok(slot) = r.reserve_job_slot() {
+                        let _ = tx.send(slot); // keep it — the slot is won, not released
+                    }
+                })
+            })
+            .collect();
+        drop(tx);
+        for t in storm {
+            t.join().expect("storm thread");
+        }
+        let won: Vec<JobSlot> = rx.try_iter().collect();
+        assert_eq!(won.len(), 10, "exactly the free slots are handed out");
+        assert!(
+            r.reserve_job_slot().is_err(),
+            "22 held + 10 won = the full cap"
+        );
+        drop(won);
+        drop(held);
+        let all: Vec<JobSlot> = (0..MAX_CONCURRENT_JOBS)
+            .map(|_| r.reserve_job_slot().expect("the storm rolled back cleanly"))
+            .collect();
+        drop(all);
     }
 
     #[test]

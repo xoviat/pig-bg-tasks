@@ -12,8 +12,8 @@
 //! busybox fixtures) skip themselves elsewhere.
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use pig_bg_tasks::bg::Handle as _;
 use pig_bg_tasks::policy::Mode;
@@ -99,7 +99,9 @@ fn look_path_exec(name: &str) -> Option<String> {
         .map(|d| d.join(name))
         .find(|p| {
             p.is_file()
-                && p.metadata().map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+                && p.metadata()
+                    .map(|m| m.permissions().mode() & 0o111 != 0)
+                    .unwrap_or(false)
         })
         .map(|p| p.to_string_lossy().into_owned())
 }
@@ -112,7 +114,11 @@ fn look_path_exec(_name: &str) -> Option<String> {
 /// One confined echo: green only when the host's mxc backend spawns and runs
 /// it (covers a missing `bwrap`, a broken sandbox, a wrong shell, …).
 fn confined_probe(f: &Fixture) -> bool {
-    let argv = vec![f.shell.clone(), "-c".to_string(), "echo PROBE_OK".to_string()];
+    let argv = vec![
+        f.shell.clone(),
+        "-c".to_string(),
+        "echo PROBE_OK".to_string(),
+    ];
     let roots =
         pig_bg_tasks::policy::writable_roots(Mode::WorkspaceWrite, &f.ws.to_string_lossy(), &[]);
     let req =
@@ -157,7 +163,10 @@ fn native_shell() -> Option<String> {
     }
     #[cfg(windows)]
     if let Ok(home) = std::env::var("USERPROFILE") {
-        let brush = PathBuf::from(&home).join(".cargo").join("bin").join("brush.exe");
+        let brush = PathBuf::from(&home)
+            .join(".cargo")
+            .join("bin")
+            .join("brush.exe");
         if brush.is_file() {
             return Some(brush.to_string_lossy().into_owned());
         }
@@ -181,11 +190,7 @@ fn confined_in(
     cwd: &std::path::Path,
 ) -> (pig_bg_tasks::bg::Exit, String) {
     let roots = pig_bg_tasks::policy::writable_roots(mode, &f.ws.to_string_lossy(), &[]);
-    let argv = vec![
-        f.shell.clone(),
-        "-c".to_string(),
-        script.to_string(),
-    ];
+    let argv = vec![f.shell.clone(), "-c".to_string(), script.to_string()];
     let req = pig_bg_tasks::runner::request::build_request(
         &argv,
         &cwd.to_string_lossy(),
@@ -260,10 +265,18 @@ fn s03_profile_write_denied_and_classified() {
     let (exit, body) = confined(&f, "s03", &script, Mode::WorkspaceWrite);
     assert_ne!(exit.code, 0, "outside write must be denied: {body}");
     assert!(
-        pig_bg_tasks::classify::denial(Some(exit.code), &body, pig_bg_tasks::classify::DENIAL_SIGNATURES),
+        pig_bg_tasks::classify::denial(
+            Some(exit.code),
+            &body,
+            pig_bg_tasks::classify::DENIAL_SIGNATURES
+        ),
         "denial must be classifiable (denial-first escalation depends on it): {body}"
     );
-    assert!(!target.exists(), "file must not exist: {}", target.display());
+    assert!(
+        !target.exists(),
+        "file must not exist: {}",
+        target.display()
+    );
 }
 
 /// **Inverted assertion** (§6): read-only has no write roots — even the
@@ -277,7 +290,11 @@ fn s04_read_only_denies_workspace_write() {
     let (exit, body) = confined(&f, "s04", &script, Mode::Readonly);
     assert_ne!(exit.code, 0, "read-only must deny workspace writes: {body}");
     assert!(
-        pig_bg_tasks::classify::denial(Some(exit.code), &body, pig_bg_tasks::classify::DENIAL_SIGNATURES),
+        pig_bg_tasks::classify::denial(
+            Some(exit.code),
+            &body,
+            pig_bg_tasks::classify::DENIAL_SIGNATURES
+        ),
         "{body}"
     );
     assert!(!target.exists());
@@ -342,7 +359,10 @@ fn s07_env_inheritance_and_lc_pins() {
     assert_eq!(exit.code, 0, "{exit:?} body={body}");
     assert!(body.contains("PATH_SET=yes"), "PATH must inherit: {body}");
     assert!(body.contains("LC=C"), "LC_MESSAGES=C pin: {body}");
-    assert!(body.contains("LC_ALL_EMPTY=yes"), "LC_ALL neutralized: {body}");
+    assert!(
+        body.contains("LC_ALL_EMPTY=yes"),
+        "LC_ALL neutralized: {body}"
+    );
 }
 
 /// E8 cwd quirk: explicit `working_directory` is honored.
@@ -416,7 +436,12 @@ fn s13_parallel_confined_spawns() {
         .map(|i| {
             let f = f.clone();
             std::thread::spawn(move || {
-                confined(&f, &format!("s13-{i}"), &format!("echo PAR_{i}"), Mode::WorkspaceWrite)
+                confined(
+                    &f,
+                    &format!("s13-{i}"),
+                    &format!("echo PAR_{i}"),
+                    Mode::WorkspaceWrite,
+                )
             })
         })
         .collect();
@@ -437,8 +462,13 @@ fn s14_confined_kill() {
         eprintln!("smoke: no sleeper binary on this host — section skipped");
         return;
     };
-    let argv = vec![f.shell.clone(), "-c".to_string(), format!("\"{sleeper}\" 30")];
-    let roots = pig_bg_tasks::policy::writable_roots(Mode::WorkspaceWrite, &f.ws.to_string_lossy(), &[]);
+    let argv = vec![
+        f.shell.clone(),
+        "-c".to_string(),
+        format!("\"{sleeper}\" 30"),
+    ];
+    let roots =
+        pig_bg_tasks::policy::writable_roots(Mode::WorkspaceWrite, &f.ws.to_string_lossy(), &[]);
     let req = pig_bg_tasks::runner::request::build_request(
         &argv,
         &f.ws.to_string_lossy(),
@@ -462,7 +492,10 @@ fn s14_confined_kill() {
     h.kill();
     let e = h.wait();
     assert!(e.killed, "{e:?}");
-    assert!(t.elapsed() < std::time::Duration::from_secs(5), "kill too slow");
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(5),
+        "kill too slow"
+    );
 }
 
 /// Epoch bookkeeping end-to-end: bind → validate → spawn under the returned
@@ -487,7 +520,10 @@ fn s15_epoch_bind_and_status_shape() {
         })
         .expect("bind converges");
     let line = eng.status_line();
-    assert!(line.starts_with("epoch 1 — converged: workspace-write"), "{line}");
+    assert!(
+        line.starts_with("epoch 1 — converged: workspace-write"),
+        "{line}"
+    );
     // spawn under the bound state
     let roots = pig_bg_tasks::policy::writable_roots(state.mode, &state.workspace, &[]);
     assert_eq!(roots.len(), 2, "workspace + temp: {roots:?}");

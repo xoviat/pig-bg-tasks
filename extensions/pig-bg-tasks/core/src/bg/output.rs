@@ -129,10 +129,7 @@ pub fn read_last_line(path: &str, scan_bytes: i64) -> String {
         return String::new();
     }
     let stripped = strip_ansi(&tail);
-    for line in stripped
-        .split(['\r', '\n'])
-        .rev()
-    {
+    for line in stripped.split(['\r', '\n']).rev() {
         let line = line.replace('\t', " ").trim().to_string();
         if !line.is_empty() {
             return line;
@@ -149,11 +146,7 @@ pub struct Streamer {
 
 /// Poll `path` every `interval`, calling `on_update` with the bounded tail
 /// when it changed. `on_update` may be `None`.
-pub fn start_stream<F>(
-    path: String,
-    interval: Duration,
-    on_update: Option<F>,
-) -> Streamer
+pub fn start_stream<F>(path: String, interval: Duration, on_update: Option<F>) -> Streamer
 where
     F: Fn(&str) + Send + 'static,
 {
@@ -206,8 +199,17 @@ mod tests {
         let body: Vec<u8> = (0..100u8).collect();
         let p = scratch("trunc", &body);
         let t = read_bounded_tail(&p, 10);
-        assert!(t.starts_with("...[truncated, showing last 10 chars]\n"), "{t}");
-        assert!(t.ends_with(&(90..100u8).collect::<Vec<u8>>().iter().map(|b| char::from(*b)).collect::<String>()));
+        assert!(
+            t.starts_with("...[truncated, showing last 10 chars]\n"),
+            "{t}"
+        );
+        assert!(t.ends_with(
+            &(90..100u8)
+                .collect::<Vec<u8>>()
+                .iter()
+                .map(|b| char::from(*b))
+                .collect::<String>()
+        ));
         let full = read_bounded_tail(&p, 1000);
         assert_eq!(full.len(), 100);
         assert!(!full.contains("truncated"));
@@ -216,7 +218,10 @@ mod tests {
 
     #[test]
     fn bounded_tail_missing_or_empty() {
-        assert_eq!(read_bounded_tail("C:\\definitely\\missing.log", 100), NO_OUTPUT);
+        assert_eq!(
+            read_bounded_tail("C:\\definitely\\missing.log", 100),
+            NO_OUTPUT
+        );
         let p = scratch("empty", b"");
         assert_eq!(read_bounded_tail(&p, 100), NO_OUTPUT);
         std::fs::remove_file(&p).ok();
@@ -235,7 +240,10 @@ mod tests {
 
     #[test]
     fn last_line_normalizes() {
-        let p = scratch("last", b"\x1b[32mgreen line\tindented\x1b[0m\n\n   \nlast!\n");
+        let p = scratch(
+            "last",
+            b"\x1b[32mgreen line\tindented\x1b[0m\n\n   \nlast!\n",
+        );
         assert_eq!(read_last_line(&p, 4096), "last!");
         let p2 = scratch("last2", b"only\tafter\ttabs\n");
         assert_eq!(read_last_line(&p2, 4096), "only after tabs");
@@ -249,9 +257,13 @@ mod tests {
         let p = scratch("stream", b"v1\n");
         let updates = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let sink = updates.clone();
-        let s = start_stream(p.clone(), Duration::from_millis(15), Some(move |t: &str| {
-            sink.lock().unwrap().push(t.to_string());
-        }));
+        let s = start_stream(
+            p.clone(),
+            Duration::from_millis(15),
+            Some(move |t: &str| {
+                sink.lock().unwrap().push(t.to_string());
+            }),
+        );
         std::thread::sleep(Duration::from_millis(80));
         std::fs::write(&p, b"v1\nv2\n").unwrap();
         std::thread::sleep(Duration::from_millis(80));

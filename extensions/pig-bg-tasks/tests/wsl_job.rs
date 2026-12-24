@@ -2,7 +2,7 @@
 //! `wsl.exe` → the generated bootstrap (toolchain check, cached
 //! from-source build) → `pig-wsl-runner` → mxc's Bubblewrap backend.
 //!
-//! Both tests are `#[ignore]`d because the first run compiles the runner
+//! These tests are `#[ignore]`d because the first run compiles the runner
 //! inside the distro (minutes; apt/rustup may also run). Run them explicitly:
 //!
 //! ```text
@@ -45,6 +45,10 @@ fn have_wsl() -> bool {
 }
 
 fn spec_for(job_id: &str, command: &str, log: &Path) -> proc::Spec {
+    spec_for_mode(job_id, command, log, Mode::WorkspaceWrite)
+}
+
+fn spec_for_mode(job_id: &str, command: &str, log: &Path, mode: Mode) -> proc::Spec {
     let ws = std::env::temp_dir().join("pig-wsl-job-ws");
     std::fs::create_dir_all(&ws).expect("workspace dir");
     let ws_s = ws.to_string_lossy().into_owned();
@@ -53,13 +57,13 @@ fn spec_for(job_id: &str, command: &str, log: &Path) -> proc::Spec {
         .to_string_lossy()
         .into_owned();
     let converged = ConvergeState {
-        mode: Mode::WorkspaceWrite,
+        mode,
         workspace: policy::canonical(&ws_s),
         temp: std::env::temp_dir().to_string_lossy().into_owned(),
         extras: vec![],
     };
     wsl::build_spec(
-        &Mode::WorkspaceWrite,
+        &mode,
         &cwd,
         command,
         &log.to_string_lossy(),
@@ -104,7 +108,10 @@ fn wsl_job_confines_the_command_inside_the_distro() {
         )
     };
     let spec = spec_for("wsljob1", &command, &log);
-    assert!(spec.request.is_none(), "the host side stays bare: one confinement, in WSL");
+    assert!(
+        spec.request.is_none(),
+        "the host side stays bare: one confinement, in WSL"
+    );
     assert_eq!(spec.argv[0], "wsl.exe");
 
     let h = proc::Handle::start(spec).expect("spawn the wsl job");
@@ -115,8 +122,14 @@ fn wsl_job_confines_the_command_inside_the_distro() {
     assert!(out.contains("WSL_JOB_OK"), "command never ran:\n{out}");
     assert!(out.contains("WRITE_OK"), "write root not writable:\n{out}");
     assert!(out.contains("RO_DENIED_OK"), "/etc not read-only:\n{out}");
-    assert!(out.contains("OUTSIDE_DENIED_OK"), "outside the root not read-only:\n{out}");
-    assert!(out.contains("temp_root=yes"), "distro temp must be writable:\n{out}");
+    assert!(
+        out.contains("OUTSIDE_DENIED_OK"),
+        "outside the root not read-only:\n{out}"
+    );
+    assert!(
+        out.contains("temp_root=yes"),
+        "distro temp must be writable:\n{out}"
+    );
     // The guest contracts: /dev/null writable (no `readonlyPaths: ["/"]`
     // covering it — mxc#2039), HOME = the distro's real home (mxc defaults
     // it to the working directory), cargo on PATH (the bootstrap's fast
@@ -126,9 +139,18 @@ fn wsl_job_confines_the_command_inside_the_distro() {
         out.contains("HOME_OK") && !out.contains("HOME_BAD"),
         "HOME must be the distro home, not the cwd:\n{out}"
     );
-    assert!(out.contains("CARGO_ON_PATH"), "cargo not on the job PATH:\n{out}");
-    assert!(out.contains("CARGO_RW"), "$HOME/.cargo must be a write root:\n{out}");
-    assert!(ws.join("sub").join("f").is_file(), "the write root really accepted the file");
+    assert!(
+        out.contains("CARGO_ON_PATH"),
+        "cargo not on the job PATH:\n{out}"
+    );
+    assert!(
+        out.contains("CARGO_RW"),
+        "$HOME/.cargo must be a write root:\n{out}"
+    );
+    assert!(
+        ws.join("sub").join("f").is_file(),
+        "the write root really accepted the file"
+    );
     assert!(
         !ws.join("..").join("..").join("outside_denied").exists(),
         "a write outside the root must not have landed"
@@ -169,7 +191,11 @@ fn aborting_a_wsl_job_kills_the_whole_tree() {
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    assert!(!h.try_wait().is_some(), "job must still be running:\n{}", read(&log));
+    assert!(
+        !h.try_wait().is_some(),
+        "job must still be running:\n{}",
+        read(&log)
+    );
 
     h.kill();
     let exit = h.wait();
@@ -230,9 +256,59 @@ fn the_second_job_of_a_version_runs_the_cached_release_binary() {
         !out.contains("compiling the release pig-wsl-runner"),
         "no build on the second job of the same version:\n{out}"
     );
-    assert!(!out.contains("apt-get") && !out.contains("rustup"),
+    assert!(
+        !out.contains("apt-get") && !out.contains("rustup"),
         "no toolchain work on a cache hit:\n{out}"
     );
+}
+
+/// The guest fallback is exercised through the REAL wsl.exe/bootstrap path
+/// in both confined modes and in danger-full-access (the guest's bare
+/// spawn). `$0` proves the payload ran as `bash <file>`, not inline.
+#[test]
+#[ignore = "first run compiles pig-wsl-runner inside the distro (minutes)"]
+fn over_long_wsl_jobs_run_from_guest_scripts_in_every_mode() {
+    if !have_wsl() {
+        return;
+    }
+    let _t = JOB_MU.lock().unwrap_or_else(|e| e.into_inner());
+
+    for (name, mode) in [
+        ("ro", Mode::Readonly),
+        ("ww", Mode::WorkspaceWrite),
+        ("bare", Mode::DangerFullAccess),
+    ] {
+        // ~180 KiB: beyond the guest's conservative 112 KiB trigger. The
+        // host payload already travels as JSON, so this specifically tests
+        // the shared conversion inside pig-wsl-runner.
+        let command = format!(
+            "{}case \"$0\" in *.sh) echo WSL_LONG_SCRIPT_OK ;; \
+             *) echo \"WSL_LONG_INLINE_BAD=$0\"; exit 97 ;; esac; \
+             echo WSL_LONG_JOB_OK",
+            "# pad\n".repeat(20_000)
+        );
+        let job_id = format!("wsllong{name}");
+        let log = std::env::temp_dir().join(format!("pig-wsl-long-{name}.log"));
+        let _ = std::fs::remove_file(&log);
+        let spec = spec_for_mode(&job_id, &command, &log, mode);
+        let h = proc::Handle::start(spec).expect("spawn the over-long wsl job");
+        let exit = h.wait();
+        let out = read(&log);
+        assert_eq!(
+            exit.code, 0,
+            "{name} over-long job failed (code {}):\n{out}",
+            exit.code
+        );
+        assert!(
+            out.contains("WSL_LONG_SCRIPT_OK") && out.contains("WSL_LONG_JOB_OK"),
+            "{name} payload did not run from its guest script:\n{out}"
+        );
+        assert!(
+            !out.contains("WSL_LONG_INLINE_BAD"),
+            "{name} payload stayed inline despite its size:\n{out}"
+        );
+        let _ = std::fs::remove_file(&log);
+    }
 }
 
 fn read(log: &Path) -> String {
