@@ -4,8 +4,8 @@
 //!
 //! Sections translate the Go smoke suite's spawn/confine/write/deny themes
 //! plus §6's *inverted* assertions (profile write now denied, schannel now
-//! succeeds). Machine-class claims: the matrix needs a usable shell
-//! (`PIG_TEST_SHELL`, brush.exe on Windows, `bash` elsewhere) and — on
+//! succeeds). Machine-class claims: the matrix needs a usable shell (host
+//! resolution — Git Bash on Windows, `bash` on Unix) and — on
 //! non-Windows hosts — a working mxc backend (Bubblewrap needs `bwrap` on
 //! PATH; Seatbelt ships with macOS), probed once; without either the sections
 //! skip with a notice instead of failing. Windows-only sections (schannel,
@@ -25,7 +25,7 @@ struct Fixture {
     /// Confined workspace (a granted read-write root).
     ws: PathBuf,
     logs: PathBuf,
-    /// Native shell (`brush.exe` by default).
+    /// Native shell (host resolution: Git Bash on Windows, `bash` on Unix).
     shell: String,
     /// `ubin<sep>host PATH` — busybox applets first (E3-bis userland).
     path: String,
@@ -152,26 +152,10 @@ fn user_home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// The native shell under test: `PIG_TEST_SHELL` → pig's `shellPath`-style
-/// default (brush.exe on Windows per the E3 decision) → host resolution
-/// (Git Bash on Windows, `bash` on Unix).
+/// The native shell under test: exactly what the extension itself resolves
+/// (Git Bash on Windows — the only shell it accepts there — and `bash` on
+/// Unix), so the matrix never runs a shell the extension would refuse.
 fn native_shell() -> Option<String> {
-    if let Ok(s) = std::env::var("PIG_TEST_SHELL") {
-        if !s.is_empty() && PathBuf::from(&s).is_file() {
-            return Some(s);
-        }
-    }
-    #[cfg(windows)]
-    if let Ok(home) = std::env::var("USERPROFILE") {
-        let brush = PathBuf::from(&home)
-            .join(".cargo")
-            .join("bin")
-            .join("brush.exe");
-        if brush.is_file() {
-            return Some(brush.to_string_lossy().into_owned());
-        }
-    }
-    // fall back to host resolution
     pig_bg_tasks::runner::shell::reset_shell_cache();
     pig_bg_tasks::runner::shell::set_configured_shell("");
     pig_bg_tasks::runner::shell::resolve().ok()

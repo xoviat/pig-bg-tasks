@@ -274,7 +274,6 @@ struct RegInner {
     /// counts against the cap exactly like a running one, and the
     /// reservation is rolled back when the guard drops.
     reserved: usize,
-    non_interactive: bool,
     notifier: Option<Arc<dyn SdkPort>>,
 }
 
@@ -325,7 +324,6 @@ impl Registry {
                 killed_count: 0,
                 total_started: 0,
                 reserved: 0,
-                non_interactive: false,
                 notifier: None,
             })),
         }
@@ -350,16 +348,6 @@ impl Registry {
 
     pub fn notifier(&self) -> Option<Arc<dyn SdkPort>> {
         self.lock().notifier.clone()
-    }
-
-    /// No UI to background FOR (print/RPC/headless — from session_start's
-    /// HasUI).
-    pub fn is_non_interactive(&self) -> bool {
-        self.lock().non_interactive
-    }
-
-    pub fn set_non_interactive(&self, v: bool) {
-        self.lock().non_interactive = v;
     }
 
     pub fn foreground_present(&self, tool_call_id: &str) -> bool {

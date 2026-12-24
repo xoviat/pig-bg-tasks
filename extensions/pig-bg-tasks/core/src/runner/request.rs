@@ -13,8 +13,8 @@ use mxc_sdk::v1::{
 
 /// The userland applets dir (settings `userlandDir`, or the drop-in
 /// `<configHome>/agent/userland`), prepended to the child PATH in both
-/// confined and bare spawns. Busybox applets supply `sed`/`grep`/`awk`/… where
-/// brush has no built-in sed. Cached per process, like the configured shell.
+/// confined and bare spawns. Busybox applets supply `sed`/`grep`/`awk`/… for
+/// shells that ship no built-ins. Cached per process, like the configured shell.
 static USERLAND: Mutex<String> = Mutex::new(String::new());
 
 /// The agent `bin` dir (the extension API's `get_agent_dir()` + `/bin`),
@@ -217,7 +217,7 @@ pub fn build_request(
 ///   never has these roots to filter);
 /// - network: always allowed (README product posture — srt-win parity),
 ///   except that a Linux guest takes Bubblewrap's deny-only ingress;
-/// - UI: enabled (`ui.disable=false`) — cmd/powershell/brush console init
+/// - UI: enabled (`ui.disable=false`) — cmd/powershell console init
 ///   needs win32k on this host (E8 quirk);
 /// - env: supplied entries layer over the inherited default (E8 quirk:
 ///   `inherit_default_environment` is required for PATH), with the LC pins
@@ -538,8 +538,8 @@ mod tests {
             "cmd.exe /c echo hi"
         );
         assert_eq!(
-            command_line_windows(&args(&["C:\\Program Files\\a\\brush.exe", "-c", "echo hi"])),
-            "\"C:\\Program Files\\a\\brush.exe\" -c \"echo hi\""
+            command_line_windows(&args(&["C:\\Program Files\\a\\bash.exe", "-c", "echo hi"])),
+            "\"C:\\Program Files\\a\\bash.exe\" -c \"echo hi\""
         );
         assert_eq!(command_line_windows(&args(&[""])), "\"\"");
         // embedded quote
@@ -810,7 +810,7 @@ mod tests {
         set_userland_dir("");
         let roots = vec!["C:\\ws".to_string(), "C:\\Temp".to_string()];
         let req = build_request(
-            &args(&["C:\\bin\\brush.exe", "-c", "echo hi"]),
+            &args(&["C:\\bin\\bash.exe", "-c", "echo hi"]),
             "C:\\ws",
             &[("FOO".into(), "bar".into())],
             &roots,
@@ -818,12 +818,12 @@ mod tests {
         assert_eq!(
             req.command,
             if cfg!(windows) {
-                "C:\\bin\\brush.exe -c \"echo hi\""
+                "C:\\bin\\bash.exe -c \"echo hi\""
             } else {
                 // POSIX rules: backslashes are not shell-safe, so the
                 // shell path is single-quoted too (never a bare `\` in
                 // front of the parser)
-                "'C:\\bin\\brush.exe' -c 'echo hi'"
+                "'C:\\bin\\bash.exe' -c 'echo hi'"
             },
             "quoting follows the host backend's parser"
         );
@@ -918,7 +918,7 @@ mod tests {
 
         // confined: PATH = userland first, then the full host PATH
         let req = build_request(
-            &args(&["brush.exe", "-c", "x"]),
+            &args(&["bash.exe", "-c", "x"]),
             "C:\\ws",
             &[],
             &[r"C:\ws".into()],
@@ -936,7 +936,7 @@ mod tests {
 
         // env_extra-carried PATH stays the base — prepend, don't replace
         let req2 = build_request(
-            &args(&["brush.exe"]),
+            &args(&["bash.exe"]),
             "C:\\ws",
             &[("PATH".into(), "D:\\only".into())],
             &[],
@@ -984,7 +984,7 @@ mod tests {
 
         // confined: helpers;userland;host
         let req = build_request(
-            &args(&["brush.exe", "-c", "x"]),
+            &args(&["bash.exe", "-c", "x"]),
             "C:\\ws",
             &[],
             &[r"C:\ws".into()],

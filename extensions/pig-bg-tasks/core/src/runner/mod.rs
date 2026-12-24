@@ -1,6 +1,9 @@
 //! MXC wrapper (plan §4/§5) — the only MXC-aware crate:
 //! - [`shell`]: `shellPath` resolution (settings win over PATH/standard
-//!   locations), WSL-alias skip;
+//!   locations);
+//! - [`gitbash`]: the Windows shell gate — Git Bash is the only shell there,
+//!   and it must be at least `gitbash::MIN_GIT_BASH_VERSION` (detected at
+//!   runtime from the install's own `git --version`);
 //! - [`request`]: `ContainerRequest` build from the converged policy
 //!   (filesystem grants, network posture, UI, env, cwd, command-line
 //!   quoting);
@@ -18,6 +21,7 @@
 
 pub mod converge;
 pub mod creds;
+pub mod gitbash;
 pub mod payload;
 pub mod proc;
 pub mod request;
@@ -103,7 +107,13 @@ impl std::fmt::Display for ErrUnavailable {
 
 impl std::error::Error for ErrUnavailable {}
 
-/// Shell could not be resolved (parity message).
+/// Shell could not be resolved (parity message). Windows names Git Bash and
+/// its minimum version, because that is the only shell resolvable there.
+#[cfg(windows)]
+pub const ERR_SHELL_UNAVAILABLE: &str = "Git Bash could not be found (Git for Windows \
+         2.98.0-rc0.windows.1 or newer is required on Windows: shellPath, then the standard Git \
+         for Windows locations, then PATH)";
+#[cfg(not(windows))]
 pub const ERR_SHELL_UNAVAILABLE: &str =
     "bash shell could not be resolved (shellPath, then PATH, then the standard shell locations)";
 

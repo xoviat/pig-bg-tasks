@@ -27,7 +27,7 @@ accidental writes by a non-malicious model, not adversarial sandbox escape.
 
 | Platform | Execution and confinement | Validation |
 |---|---|---|
-| Windows | ProcessContainer; Git Bash; job-object tree kill | Smoke matrix and WSL integration |
+| Windows | ProcessContainer; Git Bash ≥ v2.98.0-rc0.windows.1; job-object tree kill | Smoke matrix and WSL integration |
 | Linux | Bubblewrap; native bash; process-group tree kill | Native Linux suites and real WSL integration tests |
 | macOS | Seatbelt; native bash; process-group tree kill | Verified by inspection |
 
@@ -51,6 +51,10 @@ Use `-ne` during local development so the npm `pi-bg-tasks` extension does not r
 tool names. Warm the cell with `--validate-only` before timed runs; a cold build can take several
 minutes.
 
+**Windows requirement:** Git for Windows **v2.98.0-rc0.windows.1** or newer. Git Bash is the only
+supported shell there, and the installed version is checked at runtime before any command runs —
+see [Windows Git Bash](#windows-git-bash).
+
 ## Tools and job behavior
 
 | Tool | Behavior |
@@ -68,8 +72,8 @@ command runs also backgrounds it.
 
 - The quick-completion window is **2 seconds**; longer foreground commands begin live progress
   updates.
-- The default interactive timeout is **45 seconds**, after which the command moves to the
-  background. In print/RPC mode there is no auto-background timeout.
+- The default timeout is **45 seconds**, after which the command moves to the background — in
+  every mode: print/RPC sessions behave exactly like interactive ones.
 - A foreground timeout above **300 seconds** is refused. Use `run_in_background=true` for longer
   jobs.
 - At most **32 jobs** may run concurrently. Foreground and background jobs both count, and a slot
@@ -168,7 +172,8 @@ Supported fields:
 - `extraWritableDirs` (existing directories only; `~` is expanded)
 
 Configuration is read once per process. Corrupt or missing files fall back to defaults. The shell
-is selected by pig's `settings.json` `shellPath`, not by `sandbox.json`.
+is selected by pig's `settings.json` `shellPath`, not by `sandbox.json` — and on Windows that
+`shellPath` must be a Git for Windows `bash.exe` (see [Windows Git Bash](#windows-git-bash)).
 
 In `workspace-write`, default writable development directories include `~/go`, `~/.cargo`, and
 `~/.rustup`; Windows also considers `~/AppData/Local/Packages`. Missing candidates are skipped,
@@ -268,38 +273,36 @@ non-adversarial threat model.
 
 ## Windows Git Bash
 
-Native Linux/macOS bash does not need a runtime patch. Windows Git Bash uses the MSYS runtime,
-whose object permissions, named objects, and same-address fork assumptions conflict with mxc
-ProcessContainer isolation.
+Windows Git Bash uses the MSYS runtime, whose object permissions, named objects, and same-address
+fork assumptions conflict with mxc ProcessContainer isolation. Native Linux/macOS bash is not
+affected.
 
-Use the patched `msys-2.0.dll` from <https://github.com/xoviat/cygwin>. The fork's
-[`STATUS.md`](https://github.com/xoviat/cygwin/blob/mxc/STATUS.md) and
-[`FORK_FAILURES.md`](https://github.com/xoviat/cygwin/blob/mxc/FORK_FAILURES.md) document the
-runtime issues and fixes.
+### Minimum version
 
-### Install the patched runtime
+**Git for Windows v2.98.0-rc0.windows.1 or newer is a hard requirement on Windows.** Git Bash is
+the only shell this extension runs there: `shellPath`, `$SHELL`, the standard Git for Windows
+locations and `bash` on `PATH` are each accepted only when they resolve to a Git for Windows
+`bash.exe`, and any other shell (MSYS2, Cygwin, the WSL launcher, `brush.exe`) is refused.
 
-1. Install [Git for Windows](https://gitforwindows.org/).
-2. Download `msys-2.0.dll`, `install.ps1`, and `uninstall.ps1` from a
-   [cygwin fork release](https://github.com/xoviat/cygwin/releases) into one directory. The
-   `cygwin1.dll` assets are for a Cygwin installation, not Git Bash.
-3. Run the installer from elevated PowerShell:
+The requirement is enforced at runtime, not only documented. Shell resolution runs that
+installation's own `git --version` once per process and compares it with `2.98.0-rc0.windows.1`.
+A Git Bash that is older, one whose version cannot be read or parsed, and a host with no Git Bash
+at all each refuse the command with a message that names the version involved. Upgrade from
+<https://gitforwindows.org/> or with `winget upgrade Git.Git`, then restart the session so the
+version is probed again.
 
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File install.ps1                    # default Git root
-   powershell -ExecutionPolicy Bypass -File install.ps1 -GitRoot 'D:\Git'  # custom Git root
-   ```
+`shellPath` may point at a Git for Windows `bash.exe` in any location, including a custom root, but
+it must be Git Bash: a configured shell that is not Git Bash is an error rather than a fallback
+trigger.
 
-4. Point pig's `shellPath` at that installation's `bash.exe`.
-
-The installer preserves the stock DLL and enables required ASLR flags. It is safe to rerun for an
-update; `uninstall.ps1` restores the original runtime and flags.
+`run_in_wsl=true` is unaffected: those jobs never resolve a host shell (`wsl.exe` starts them and
+the guest runner uses the distro's own `bash`), so this gate applies only to commands that run on
+the Windows host.
 
 ### Transient startup retry
 
-Even with the patched runtime, MSYS can occasionally fail during DLL initialization with
-`0xC0000142` before bash executes the payload. Eligible confined Windows Git Bash jobs therefore
-use a bounded startup retry:
+MSYS can occasionally fail during DLL initialization with `0xC0000142` before bash executes the
+payload. Eligible confined Windows Git Bash jobs therefore use a bounded startup retry:
 
 1. A bash-builtin marker is emitted before the payload and scrubbed from the log.
 2. Only a pre-marker `0xC0000142` exit is retried, with at most three fresh attempts.
@@ -308,7 +311,7 @@ use a bounded startup retry:
 4. Failed-attempt logs are retained separately, `BASH_ENV`/`ENV` are suppressed, and a 5-second
    startup timeout kills the attempt.
 
-Bare jobs, WSL jobs, non-Windows hosts, and other shells never use this retry. See the
+Bare jobs, WSL jobs, and non-Windows hosts never use this retry. See the
 [startup state machine](extensions/pig-bg-tasks/core/src/runner/proc.rs) and
 [changelog](CHANGELOG.md) for implementation details and test history.
 

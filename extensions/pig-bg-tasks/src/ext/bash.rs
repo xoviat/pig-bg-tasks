@@ -39,8 +39,7 @@ const BG_GUIDELINE4: &str = "Check background task status with bg_list; read a t
 /// The foreground timeout cap: a call WITHOUT `run_in_background` may not
 /// ask for more than 5 minutes of foreground waiting. Above this the tool
 /// refuses (fail-closed, nothing executes) and points at
-/// `run_in_background=true` — a foreground block this long stalls the turn,
-/// and in print/RPC mode there is no auto-background to save it.
+/// `run_in_background=true` — a foreground block this long stalls the turn.
 pub const MAX_FOREGROUND_TIMEOUT_SECS: u64 = 5 * 60;
 
 /// The single composed bash tool.
@@ -417,17 +416,15 @@ fn build_spec(
 }
 
 /// Is this the shell the MSYS `0xC0000142` startup retry exists for? A
-/// Windows host AND Git for Windows' `bash.exe` — a `bash.exe` under a
-/// directory named `git` (the standard `Git\{bin,usr\bin,mingw64\bin}`
-/// layout wherever the install lives). MSYS2, Cygwin, the WSL alias and
-/// `brush.exe` never match, so the handshake is instrumented only where the
-/// observed failure (and the builtins it needs) actually apply.
+/// Windows host AND a real Git for Windows `bash.exe` — the same structural
+/// test [`crate::runner::gitbash`] uses to make Git Bash the required
+/// Windows shell. The retry is instrumented only where the observed failure
+/// (and the builtins it needs) actually apply.
 fn startup_probe_eligible(shell_path: &str) -> bool {
     if !cfg!(windows) {
         return false; // the failure and this whole retry are Windows-only
     }
-    let n = shell_path.replace('/', "\\").to_lowercase();
-    n.ends_with("\\bash.exe") && n.split('\\').any(|part| part == "git")
+    crate::runner::gitbash::is_git_bash(shell_path)
 }
 
 /// The payload prefix: a bash-builtin-only handshake on stderr, then the
@@ -582,7 +579,6 @@ fn run_foreground(
     let started = Instant::now();
     let quick_end = started + Duration::from_millis(crate::bg::QUICK_COMPLETION_MS);
     let deadline = started + Duration::from_millis(timeout_ms);
-    let interactive = !reg.is_non_interactive();
     let mut streaming = false;
     let mut hinted = false;
     #[allow(unused_assignments)] // every loop exit path assigns before break
@@ -599,16 +595,18 @@ fn run_foreground(
             hinted = true;
             continue;
         }
-        // Auto-background timer (interactive sessions only). Sending the
-        // pause onto the same channel keeps promotion ordering explicit.
-        if interactive && !pause_pending.load(Ordering::SeqCst) && now >= deadline {
+        // Auto-background timer — every session, print/RPC included: a
+        // non-interactive caller gets exactly the interactive behavior.
+        // Sending the pause onto the same channel keeps promotion ordering
+        // explicit.
+        if !pause_pending.load(Ordering::SeqCst) && now >= deadline {
             pause_pending.store(true, Ordering::SeqCst);
             let _ = event_tx.send(ForegroundEvent::Pause(BackgroundReason::Timeout));
         }
 
         let next_deadline = if !streaming {
             Some(quick_end)
-        } else if interactive && !pause_pending.load(Ordering::SeqCst) {
+        } else if !pause_pending.load(Ordering::SeqCst) {
             Some(deadline)
         } else {
             None
@@ -847,43 +845,51 @@ mod tests {
 
     /// Only Git for Windows' `bash.exe` is eligible: the handshake is
     /// instrumented for the shell whose `0xC0000142` startup failure this
-    /// retries, and for no other host/shell combination.
+    /// retries, and for no other host/shell combination. Detection is
+    /// structural (the install root above `bash.exe` ships `cmd\git.exe`),
+    /// so the layouts are built on disk here instead of asserted as strings.
     #[cfg(windows)]
     #[test]
     fn only_windows_git_bash_is_handshake_eligible() {
-        // the Git for Windows layouts, wherever the install lives
-        assert!(startup_probe_eligible(r"C:\Program Files\Git\bin\bash.exe"));
-        assert!(startup_probe_eligible(
-            r"C:\Program Files\Git\usr\bin\bash.exe"
-        ));
-        assert!(startup_probe_eligible(
-            r"C:\Users\x\AppData\Local\Programs\Git\bin\bash.exe"
-        ));
-        assert!(startup_probe_eligible("D:/tools/Git/mingw64/bin/bash.exe"));
-        // other bash implementations
+        let base = std::env::temp_dir().join(format!("pi-probe-elig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mk = |rel: &str| {
+            let p = base.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"MZ").unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        let in_git = |rel: &str| mk(&format!("Git/{rel}"));
+        // a Git for Windows install: cmd\git.exe lives in the root above
+        // every one of its bash.exe layouts
+        mk("Git/cmd/git.exe");
+        assert!(startup_probe_eligible(&in_git("bin/bash.exe")));
+        assert!(startup_probe_eligible(&in_git("usr/bin/bash.exe")));
+        assert!(startup_probe_eligible(&in_git("mingw64/bin/bash.exe")));
+        // other Windows shells: their own roots, no cmd\git.exe above them
         assert!(
-            !startup_probe_eligible(r"C:\msys64\usr\bin\bash.exe"),
+            !startup_probe_eligible(&mk("msys64/usr/bin/bash.exe")),
             "MSYS2 ≠ Git Bash"
         );
         assert!(
-            !startup_probe_eligible(r"C:\cygwin64\bin\bash.exe"),
+            !startup_probe_eligible(&mk("cygwin64/bin/bash.exe")),
             "Cygwin ≠ Git Bash"
         );
         assert!(
             !startup_probe_eligible(r"C:\Windows\System32\bash.exe"),
             "WSL alias"
         );
+        // not bash at all
+        assert!(!startup_probe_eligible(&mk("Git/cmd/git.exe")));
         assert!(
-            !startup_probe_eligible(r"C:\Program Files\Git\cmd\git.exe"),
+            !startup_probe_eligible(&mk("Git/bin/brush.exe")),
             "not bash"
         );
-        assert!(!startup_probe_eligible(r"C:\bin\brush.exe"), "not bash");
         assert!(
             !startup_probe_eligible("/usr/bin/bash"),
             "a Unix path is never eligible"
         );
-        // a `git` FILE component must not count (only a directory)
-        assert!(!startup_probe_eligible(r"C:\tools\git.exe\bash.exe"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[cfg(not(windows))]

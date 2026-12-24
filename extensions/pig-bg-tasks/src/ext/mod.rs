@@ -120,7 +120,6 @@ pub fn build() -> Extension {
     let _ = ext.on_event("session_start", |ctx, _data: &mut Value| {
         let reg = Registry::shared();
         reg.set_notifier(port_for(ctx));
-        reg.set_non_interactive(!ctx.has_ui());
         crate::bg::registry::sweep_stale_logs(SystemTime::now());
         // …and the long-command payload scripts (same 24 h window): a
         // script whose extension died before its exit hook could run is
@@ -133,7 +132,8 @@ pub fn build() -> Extension {
         }
         // The configured bash: settings' shellPath wins over every fallback
         // (pi core's documented resolution order), so the host's configured
-        // shell — not a PATH accident like the WSL alias — runs commands.
+        // shell runs commands — and on Windows only a Git Bash shellPath is
+        // accepted at all (shell.rs enforces it, with the minimum version).
         let configured = ctx
             .get_settings()
             .ok()
@@ -142,7 +142,8 @@ pub fn build() -> Extension {
         crate::runner::shell::set_configured_shell(&configured);
         // Userland applets on the child PATH (E3-bis gap): settings'
         // `userlandDir` names a busybox-applet dir (sed/grep/awk/…), prepended
-        // in both confined and bare spawns — brush has no built-in sed. Fallback when the setting
+        // in both confined and bare spawns — the applets supply the tools a
+        // bare-bones shell has no built-in for. Fallback when the setting
         // is absent: `<configHome>/agent/userland` if it exists (drop-in dir,
         // no settings edit needed). Both seams feed crate::runner::request's PATH
         // prepend (seam: settings `userlandDir` or <configHome>/agent/userland).

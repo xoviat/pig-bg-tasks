@@ -1910,8 +1910,7 @@ mod tests {
     #[cfg(windows)]
     fn git_bash_or_skip() -> Option<String> {
         let shell = crate::runner::shell::resolve().ok()?;
-        let n = shell.replace('/', "\\").to_lowercase();
-        (n.ends_with("\\bash.exe") && n.split('\\').any(|c| c == "git")).then_some(shell)
+        crate::runner::gitbash::is_git_bash(&shell).then_some(shell)
     }
 
     /// End-to-end on a Windows host that has Git Bash: the payload's own

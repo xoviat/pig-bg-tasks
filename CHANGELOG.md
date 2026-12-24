@@ -1,5 +1,35 @@
 # Changelog
 
+## [Unreleased]
+
+- **Git Bash is now a hard, runtime-enforced Windows requirement** (`core/src/runner/gitbash.rs`
+  (new), `core/src/runner/{shell,mod,proc}.rs`, `src/ext/bash.rs`).
+  1. **Git for Windows ≥ v2.98.0-rc0.windows.1.** Shell resolution runs the resolved install's own
+     `git --version` once per process (one spawn on a worker thread, a channel deadline rather than
+     a poll loop, verdict cached per shell path) and refuses an older version, an unreadable or
+     unparseable version, and a host with no Git Bash at all. `.rcN` and `-rcN` spellings compare as
+     the same prerelease; the `.windows.N` packaging suffix never takes part in the comparison.
+  2. **No other shell runs on Windows.** `shellPath`, `$SHELL`, the standard Git for Windows
+     locations and `bash` on `PATH` are accepted only when they resolve to a Git for Windows
+     `bash.exe` — a structural check (`cmd\git.exe` in the install root above `bash.exe`) that
+     rejects MSYS2, Cygwin and the WSL launcher. A configured non-Git-Bash `shellPath` is an error
+     rather than a fallback trigger. The same predicate replaces the old "directory named `git`"
+     heuristic behind the MSYS startup handshake, and the separate WSL-alias PATH exclusion is now
+     implied by the gate.
+  3. **The patched `msys-2.0.dll` install is gone from the README** — v2.98.0-rc0.windows.1 or
+     newer is the documented requirement instead.
+
+- **Print/RPC sessions auto-background exactly like interactive ones** (`core/src/bg/registry.rs`,
+  `src/ext/{bash,mod}.rs`). `Registry::non_interactive` and its `session_start` wiring
+  (`HasUI`) are removed, and the foreground loop's `interactive` gating goes with them: the 45 s
+  default timeout, the quick-completion window and the promotion message now apply in every
+  session mode. The "in print/RPC mode there is no auto-background timeout" exception is gone.
+
+- **Tests and support code drop other-bash fallbacks** (`tests/smoke.rs`,
+  `core/src/runner/request.rs`): the smoke matrix uses host resolution (Git Bash on Windows, `bash`
+  on Unix) instead of `PIG_TEST_SHELL`/`brush.exe`, and the command-line quoting fixtures name
+  `bash.exe`.
+
 ## [0.4.0] - 2026-12-23
 
 - **Event-driven supervision replaces periodic task/process polling** (`core/src/runner/proc.rs`,

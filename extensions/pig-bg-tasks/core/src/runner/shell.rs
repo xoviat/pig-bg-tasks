@@ -1,11 +1,13 @@
 //! Port of `internal/runner`'s shell resolution — parity with pi core's
 //! documented order, adapted per host: the configured `shellPath` setting
-//! first on every platform; on Windows `$SHELL`, the standard Git for
-//! Windows locations, then `bash` on PATH; on Unix `bash` on PATH first
-//! (this tool's payloads are bash scripts — a non-bash `$SHELL` must not
-//! silently become the engine), the fixed `/bin`/`/usr/local/bin` locations,
-//! then `$SHELL` last. WSL launcher aliases are skipped on PATH unless
-//! configured explicitly, so bare commands never land in WSL by surprise.
+//! first on every platform; on Unix `bash` on PATH first (this tool's
+//! payloads are bash scripts — a non-bash `$SHELL` must not silently become
+//! the engine), the fixed `/bin`/`/usr/local/bin` locations, then `$SHELL`
+//! last. On Windows **Git Bash is the only accepted shell**: every candidate
+//! (`shellPath`, `$SHELL`, the standard Git for Windows locations, `bash` on
+//! PATH) must resolve to a Git for Windows `bash.exe`, and it must be at
+//! least [`crate::runner::gitbash::MIN_GIT_BASH_VERSION`] — both gates live
+//! in the candidate loop below and are checked once per resolved path.
 //! Cached per process.
 
 use std::path::Path;
@@ -42,8 +44,9 @@ pub fn resolve() -> Result<String, String> {
     let mut candidates: Vec<String> = Vec::new();
     let configured = configured_shell();
     if !configured.is_empty() {
-        // Explicit user choice wins outright — even a WSL/cygwin shell that
-        // would be skipped below is honored when named in settings.
+        // Explicit user choice wins outright — on Windows it still has to BE
+        // Git Bash (enforced in the candidate loop: a non-Git-Bash
+        // shellPath is an error, not a fallback trigger).
         candidates.push(configured.clone());
     }
     if cfg!(windows) {
@@ -70,15 +73,11 @@ pub fn resolve() -> Result<String, String> {
             }
         }
         if let Some(p) = look_path("bash") {
-            if !is_wsl_alias(&p) {
-                candidates.push(p);
-            }
+            candidates.push(p);
         }
     } else {
         if let Some(p) = look_path("bash") {
-            if !is_wsl_alias(&p) {
-                candidates.push(p);
-            }
+            candidates.push(p);
         }
         for fixed in ["/bin/bash", "/usr/local/bin/bash"] {
             candidates.push(fixed.to_string());
@@ -92,6 +91,23 @@ pub fn resolve() -> Result<String, String> {
     for c in candidates {
         let p = Path::new(&c);
         if p.is_file() {
+            #[cfg(windows)]
+            {
+                // Git Bash is the ONLY supported Windows shell: a shellPath
+                // that names another shell is an error the user must fix,
+                // while a `$SHELL`/PATH accident is skipped in favor of the
+                // standard Git for Windows locations below it in the order.
+                if !crate::runner::gitbash::is_git_bash(&c) {
+                    if c == configured {
+                        return Err(crate::runner::gitbash::git_bash_required(&c));
+                    }
+                    continue;
+                }
+                // …and it must be new enough. Enforced here — the single
+                // choke point every spawn, the status line and the sandbox
+                // verdict chain resolve through (verdict cached per path).
+                crate::runner::gitbash::require(&c)?;
+            }
             // Go: EvalSymlinks-else-Clean shape, but dunce-cleaned (no `\\?\`
             // prefix in user-visible shell paths).
             let abs = crate::policy::canonical(&c);
@@ -156,12 +172,6 @@ fn is_executable_file(p: &std::path::Path) -> bool {
             .unwrap_or(false)
 }
 
-/// WSL launcher that would silently run commands inside a WSL distro.
-pub fn is_wsl_alias(p: &str) -> bool {
-    let n = p.replace('/', "\\").to_lowercase();
-    n.ends_with("\\microsoft\\windowsapps\\bash.exe") || n.ends_with("\\system32\\bash.exe")
-}
-
 /// Tests only.
 pub fn reset_shell_cache() {
     *g(&RESOLVED) = None;
@@ -174,6 +184,10 @@ mod tests {
 
     static ENV_MU: Mutex<()> = Mutex::new(());
 
+    /// Unix parity: an existing configured path wins outright, and a
+    /// configured-but-missing path falls through to the next candidate.
+    /// Windows has its own rule — `shellPath` must name Git Bash.
+    #[cfg(not(windows))]
     #[test]
     fn configured_shell_wins_over_everything() {
         let _t = ENV_MU.lock().unwrap_or_else(|e| e.into_inner());
@@ -181,22 +195,22 @@ mod tests {
         // parity: every candidate is stat'd — the configured path must exist
         let dir = std::env::temp_dir().join("pi-shell-cfg");
         std::fs::create_dir_all(&dir).unwrap();
-        let exe = dir.join("brush.exe");
+        let exe = dir.join("bash.exe");
         std::fs::write(&exe, b"MZ").unwrap();
         set_configured_shell(&exe.to_string_lossy());
         let got = resolve().unwrap();
-        assert!(got.replace('\\', "/").ends_with("brush.exe"), "{got}");
+        assert!(got.replace('\\', "/").ends_with("bash.exe"), "{got}");
         assert!(
             !got.contains("\\\\?\\"),
             "no verbatim prefix in shell paths: {got}"
         );
         // a configured-but-missing path falls through to the next candidate
         // (Go parity: candidates are stat-gated)
-        set_configured_shell("C:\\custom\\brush.exe");
+        set_configured_shell("C:\\custom\\bash.exe");
         match resolve() {
             Ok(p) => assert_ne!(
                 p.to_lowercase(),
-                "c:\\custom\\brush.exe",
+                "c:\\custom\\bash.exe",
                 "missing file wins"
             ),
             Err(e) => assert_eq!(e, ERR_SHELL_UNAVAILABLE),
@@ -206,25 +220,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Windows: an explicit `shellPath` that is not Git Bash is refused —
+    /// Git Bash is the only supported shell there, so a wrong shellPath is an
+    /// error to fix rather than a fallback trigger. A configured-but-missing
+    /// path still falls through (candidates stay stat-gated).
+    #[cfg(windows)]
     #[test]
-    fn wsl_alias_detection() {
-        // Go parity: the suffix check targets the LOCALAPPDATA alias location
-        // and System32 — Program Files\WindowsApps is NOT matched (same in Go).
-        assert!(is_wsl_alias(
-            "C:\\Users\\x\\AppData\\Local\\Microsoft\\WindowsApps\\bash.exe"
-        ));
-        assert!(is_wsl_alias("C:\\Windows\\System32\\bash.exe"));
-        assert!(!is_wsl_alias("C:\\Program Files\\Git\\bin\\bash.exe"));
+    fn configured_shell_must_be_git_bash() {
+        use crate::runner::gitbash::MIN_GIT_BASH_VERSION;
+        let _t = ENV_MU.lock().unwrap_or_else(|e| e.into_inner());
+        reset_shell_cache();
+        let dir = std::env::temp_dir().join("pi-shell-cfg");
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("bash.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        set_configured_shell(&exe.to_string_lossy());
+        let err = resolve().unwrap_err();
+        assert!(err.contains("not Git Bash"), "{err}");
+        assert!(err.contains(MIN_GIT_BASH_VERSION), "{err}");
+
+        set_configured_shell("C:\\custom\\missing\\bash.exe");
+        match resolve() {
+            Ok(p) => assert_ne!(
+                p.to_lowercase(),
+                "c:\\custom\\missing\\bash.exe",
+                "missing file wins"
+            ),
+            Err(e) => assert!(
+                e == ERR_SHELL_UNAVAILABLE || e.contains(MIN_GIT_BASH_VERSION),
+                "clean failure: {e}"
+            ),
+        }
+        set_configured_shell("");
+        reset_shell_cache();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn resolve_finds_something_on_this_host_or_fails_cleanly() {
+        use crate::runner::gitbash::MIN_GIT_BASH_VERSION;
         let _t = ENV_MU.lock().unwrap_or_else(|e| e.into_inner());
         reset_shell_cache();
         set_configured_shell("");
         match resolve() {
             Ok(p) => assert!(!p.is_empty()),
-            Err(e) => assert_eq!(e, ERR_SHELL_UNAVAILABLE),
+            // no shell, no Git Bash, or a Git Bash below the minimum: all of
+            // them fail cleanly with a message that says which
+            Err(e) => assert!(
+                e == ERR_SHELL_UNAVAILABLE || e.contains(MIN_GIT_BASH_VERSION),
+                "clean failure: {e}"
+            ),
         }
     }
 
