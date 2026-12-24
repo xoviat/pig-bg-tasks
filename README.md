@@ -1,494 +1,370 @@
-# pig-bg-tasks (Rust)
+# pig-bg-tasks
 
-**[`pi-bg-tasks`](https://www.npmjs.com/package/pi-bg-tasks), but in Rust + sandbox.**
+Background bash jobs for PiG, written in Rust, with an optional [mxc](https://github.com/microsoft/mxc)
+permission sandbox. It is a port of [`pi-bg-tasks`](https://www.npmjs.com/package/pi-bg-tasks)
+([source](https://github.com/cyzlmh/pi-extensions/tree/main/pi-bg-tasks)) with sandbox policy,
+denial-first escalation, WSL execution, and event-driven process supervision added.
 
-[`pi-bg-tasks`](https://www.npmjs.com/package/pi-bg-tasks) (npm) is the lightweight background-bash
-extension for PiG — `run_in_background`, timeout auto-background, `Ctrl+Shift+B`, completion
-notifications ([source](https://github.com/cyzlmh/pi-extensions/tree/main/pi-bg-tasks)). This repo
-is that extension rewritten in Rust against the PiG Rust SDK, **plus a permission sandbox**: every
-bash spawn can be confined in a Microsoft eXecution Container ([mxc](https://github.com/microsoft/mxc),
-via `mxc-sdk` 1.1.0 on crates.io) instead of running bare.
+## Highlights
 
-**What the sandbox adds over `pi-bg-tasks`:**
+- **One composed `bash` tool** for foreground and background execution, sandbox permissions, and
+  Windows→WSL jobs.
+- **Three permission modes:** `read-only`, `workspace-write`, and an explicit
+  `danger-full-access` escape hatch.
+- **Background-job lifecycle:** timeout or manual backgrounding, completion notifications,
+  hung-task reminders, output logs, and whole-tree termination.
+- **Event-driven idle behavior:** process exit, output, cancellation, and status changes arrive as
+  events rather than periodic polling loops.
+- **Cross-platform long commands:** oversized payloads run from temporary script files instead of
+  failing at Windows or Linux argument limits.
+- **Extension status API:** other extensions can observe busy state through `pi.events`.
 
-- **One composed `bash` tool** — sandbox params (`sandbox_permissions`, `justification`) and bg
-  params (`run_in_background`, `timeout`, `description`) in a single tool with one execute path.
-  Every spawn — foreground, quick-window, background — goes through the same spec builder; the only
-  unconfined path is an explicit `danger-full-access`. On Windows, `run_in_wsl=true` moves the command into
-  a WSL distro under the same mode ([below](#running-inside-wsl-run_in_wsltrue)).
-- **Permission modes** with fail-closed confinement, denial-first escalation and denial
-  classification ([below](#how-the-sandbox-works)).
-- **`/sandbox [mode]`** — inspect or switch the mode process-wide.
+**Scope:** bash execution only. File write/edit tools belong to a separate permission-system
+extension. There is **no outbound network isolation**. The threat model is protection against
+accidental writes by a non-malicious model, not adversarial sandbox escape.
 
-**Scope: bash only.** write/edit belong to a separate permission-system extension and are never
-intercepted. **Network is always allowed** (no isolation). Threat model: fat-finger protection for a
-non-malicious model — not adversarial isolation.
+### Platform support
 
-**Platform status: Windows, Linux and macOS.** The sandbox is mxc everywhere — the same
-`Containment::Process` request resolves per host to ProcessContainer (Windows), Bubblewrap (Linux)
-or Seatbelt (macOS) — and the bare path is platform-native (job-object tree kill on Windows,
-process-group kill on Unix; Git Bash on Windows, `bash` on PATH elsewhere). **Windows is the
-runtime-tested platform** (gates E1–E10 + R11, smoke matrix 14/14); **Linux is now
-runtime-tested too**, through the `wsl` jobs: the
-first job compiles the engine inside a real distro and `tests/wsl_job.rs` asserts the Bubblewrap
-confinement, the tree kill and the release-cache contract (the smoke matrix still self-skips where
-the host lacks a shell or the mxc backend). The old Windows→Linux cross check
-(`cargo check --target x86_64-unknown-linux-gnu --all-targets`) is no longer the gate: it dies in
-`openssl-sys`, since cross-compiling mxc's native-tls needs a target-matching OpenSSL no Windows
-host has — a native `cargo check --all-targets` inside WSL is strictly stronger. **macOS remains
-verified by inspection.**
+| Platform | Execution and confinement | Validation |
+|---|---|---|
+| Windows | ProcessContainer; Git Bash; job-object tree kill | Smoke matrix and WSL integration |
+| Linux | Bubblewrap; native bash; process-group tree kill | Native Linux suites and real WSL integration tests |
+| macOS | Seatbelt; native bash; process-group tree kill | Verified by inspection |
 
-## Install / develop
+The bare path is used only for `danger-full-access`. Confined jobs use the same
+`Containment::Process` request shape on every host.
+
+## Install
 
 ```bash
-# users — install the Package from npm (first use builds a runtime cell,
-# which needs a Cargo/Rust toolchain on the machine):
+# Install from npm. First use builds a runtime cell and requires Rust/Cargo.
 pig install npm:pig-bg-tasks
 
-# from the repository root (the npm Package):
-pig install . --validate-only --json                # cell build + registration check
-PIG_HOME=<scratch-home> pig -ne -e "$(pwd)/extensions/pig-bg-tasks" -p   # piped-prompt run
+# From this repository root: build and validate the package without registering it.
+pig install . --validate-only --json
 
-# plain cargo — run inside the crate:
-cd extensions/pig-bg-tasks
-cargo test                            # 33 tests: 18 unit + 14 smoke + 1 Go-client (4 wsl tests self-ignore) — the engine's 181 unit tests live in core/
-cargo clippy --all-targets -- -D warnings   # clippy gate: warnings are errors (both crates)
-cargo check --target x86_64-unknown-linux-gnu --all-targets   # Unix compile gate (rustup target add first)
+# Run the local extension without loading ambient extensions.
+PIG_HOME=<scratch-home> pig -ne -e "$(pwd)/extensions/pig-bg-tasks" -p
 ```
 
-Rules that are easy to get wrong:
+Use `-ne` during local development so the npm `pi-bg-tasks` extension does not register the same
+tool names. Warm the cell with `--validate-only` before timed runs; a cold build can take several
+minutes.
 
-- **The extension root is `extensions/pig-bg-tasks/`, and its directory name is the extension
-  identity** — a `-e <dir>` selection registers under the directory's name, and the factory
-  registers `pig-bg-tasks`; a mismatch fails with `register:name_mismatch`. The crate's
-  `Cargo.toml`, `src/` and `tests/` live there. This repository root is the npm **Package**
-  (`package.json` with `pi.extensions: ["extensions/*"]`), and its npm name is `pig-bg-tasks`
-  too, so the Package-selected identity matches as well.
-- **`-ne` always** (skip ambient extensions — npm `pi-bg-tasks` registers the same tool names) with
-  an explicit `-e`.
-- **`pig-sdk` is never in `Cargo.toml`** (no `[patch]` either): pig resolves it at cell-build time
-  into its own state dir. `.cargo/config.toml` carries a path patch for plain `cargo` runs only —
-  machine-local, never shipped.
-- **Freeze the tree during pig builds** (content-hash check) and warm the cell with
-  `--validate-only` before timed piped runs (cold cell ≈ 9 min, warm ≈ 60 s).
+## Tools and job behavior
 
-## Tools
-
-| tool | notes |
+| Tool | Behavior |
 |---|---|
-| `bash` | composed: sandbox params (`sandbox_permissions`, `justification`) + bg params (`run_in_background`, `timeout`, `description`) + `run_in_wsl` (Windows: run inside WSL under the same mode). Denial-first escalation. 2 s quick-completion window (then live streaming); timeout auto-background (default 45 s) is **interactive-only** — in print/RPC the command runs out. A **foreground timeout above 5 min (300 s) is refused** (fail-closed, before the denial ledger) — long runs must use `run_in_background=true`. **32 concurrent jobs** (foreground and background both count; the slot is reserved atomically before the spawn) — a call past the cap is refused until one frees. |
-| `bg_list` | running first, then recent terminal (lazy eviction of notified jobs). |
-| `bg_output` | meta + last 32 KiB + log path; latches the completion notification. |
-| `bg_stop` | Job-object terminate (whole tree) + bounded wait; latches silently first, returns real outcome. |
+| `bash` | Runs a command with background, timeout, sandbox, and Windows WSL parameters. |
+| `bg_list` | Lists running jobs first, followed by recent terminal jobs. |
+| `bg_output` | Returns job metadata, the last 32 KiB of output, and the log path. |
+| `bg_stop` | Terminates the whole process tree and waits for the real exit, with a bounded grace period. |
 
-Commands: `/sandbox [mode]` (process-wide, with completions), `/bg`, `/bg-tasks`.
-Shortcut: `Ctrl+Shift+B`. Message renderers: `<task-notification>` and
-`<task-hung-notification>` (one `● summary` line each).
-Steering (Enter mid-stream) auto-backgrounds running foreground commands.
+Commands: `/sandbox [mode]`, `/bg`, and `/bg-tasks`.
+Shortcut: `Ctrl+Shift+B` backgrounds a running foreground command. Steering a message while a
+command runs also backgrounds it.
 
-Notifications are **exactly-once** via a check-and-set latch before send: any path that already
-surfaced the outcome (`bg_output`/`bg_stop`, deliberate kill) suppresses it; a failed send is lost,
-never retried. **User-initiated stops emit zero notifications by design.** Delivery is
-`deliverAs=steer, triggerTurn=true` through a retained SDK context.
+### Foreground and concurrency rules
 
-**Hung-task check**: a command that was *not* launched with `run_in_background` but was backgrounded
-(timeout auto-background, `Ctrl+Shift+B`, steering) and is **still running 10 minutes later** gets one
-extra steered notification — `<task-hung-notification>` (`<backgrounded_for>`, `<running_for>`,
-`<tail_preview>`, and the instruction *"Call bg_list to see all tasks, then call bg_stop for any hung
-tasks."*) — telling the model to `bg_list` and then `bg_stop` any hung tasks. Exactly-once per task
-(its own `hung_notified` latch, independent of the completion latch — it can neither steal nor be
-stolen by a completion); a task that finished or was stopped during the 10-minute window sends
-nothing, and tasks launched with `run_in_background=true` are exempt by design: they are intentional,
-not backgrounded-against-the-model's-plan.
+- The quick-completion window is **2 seconds**; longer foreground commands begin live progress
+  updates.
+- The default interactive timeout is **45 seconds**, after which the command moves to the
+  background. In print/RPC mode there is no auto-background timeout.
+- A foreground timeout above **300 seconds** is refused. Use `run_in_background=true` for longer
+  jobs.
+- At most **32 jobs** may run concurrently. Foreground and background jobs both count, and a slot
+  is reserved atomically before spawn.
 
-Logs: `%TEMP%\pi-bg-tasks\<taskId>.log` (the temp root is inside the workspace-write grant — a
-confined child writes its own log). Bare and confined spawns both pump stdout/stderr through
-append-mode writers into the same log. On a **Windows Git Bash** job that stderr
-pump also carries the pre-start handshake described below, so a transient MSYS `0xC0000142`
-startup failure is retried instead of failing the job. **A command that no longer fits the
-platform's single-argument ceiling** — the Windows command line (32,767 UTF-16 units for
-`CreateProcess`, measured on the joined, quoted line) or Linux's `MAX_ARG_STRLEN` (128 KiB per
-`execve` argument, measured in bytes after POSIX quoting — native Linux jobs *and* the WSL guest's
-`bash -c` payload) — is written to `%TEMP%\pi-bg-tasks\scripts\<taskId>.sh` (the guest's own temp
-dir for a `wsl` job) and run as `bash <file>` instead of `bash -c <payload>` — only the payload is
-over-long, so the rest of the spawn (shell, handshake, request, env) is unchanged, and `$0` is the
-script path rather than `bash`. The file is created **exclusively** (never truncates another job's
-script), owner-only (`0600`) on Unix, unlinked when its job exits (or when the spawn fails); a
-leftover is swept with the logs after 24 h. A confined **read-only** job gets an explicit
-read-only grant for that one file (on Linux `/tmp` is not in the broad-read list). Cap 64 MiB with
-auto-kill; `session_start` sweeps logs and stale payload scripts older than 24 h; `session_shutdown`
-silently kills everything (Job objects guarantee no
-orphans, even on hard extension death).
+### Notifications
 
-**Supervision is event-driven.** Bare children use blocking `Child::wait`; confined jobs use an
-OS process-death notification (`waitid(WNOWAIT)` on Unix, a process-handle wait on Windows) followed
-by mxc's normal blocking reap/cleanup. Neither path holds the mxc kill mutex while idle or periodically
-calls `try_wait`. Foreground exit, pause, and cancellation share one channel with deadline-only
-timeouts. Every appended log chunk also publishes to per-log subscribers: foreground progress,
-the WSL output relay, and the 64 MiB output cap are driven by those events, not file-tail/size
-polling. Startup readiness and pump EOF use channels/condition variables, and the deprecated socket
-watcher pairs a blocking frame receiver with a blocking peer-EOF reader instead of a liveness timer.
-Remaining sleeps are finite connection retries/error backoff and the one-shot hung-task timer.
+Completion delivery uses `deliverAs=steer, triggerTurn=true` and an exactly-once latch. Reading a
+terminal result with `bg_output`, stopping a job deliberately, or otherwise surfacing its outcome
+suppresses a duplicate notification. User-initiated stops send no completion notification.
 
-## Status event bus
+A command that was promoted to the background and is still running **10 minutes later** receives
+one `<task-hung-notification>`. Jobs launched directly with `run_in_background=true` are exempt:
+they were intentionally backgrounded.
 
-The supported way for **another extension** to watch this session's task busy state — no socket, no
-protocol version, no parent/child relationship: `pi.events` is shared with every other realm of the
-session, so any extension (node, python, rust) can listen to it.
+### Logs and event-driven supervision
 
-| endpoint | direction | carries |
-|---|---|---|
-| `pig-bg-tasks:status` | **we emit** | a busy/not-busy status as the state changes, one status when the session starts, and the answer to a request |
-| `pig-bg-tasks:status.request` | **we listen** | "give me the current status" from another extension — answered on `pig-bg-tasks:status` |
+Logs and payload scripts live under the platform temp directory in `pi-bg-tasks/`. Bare and
+confined jobs both pump stdout and stderr through append-mode writers.
 
-Two endpoints because the bus is fire-and-forget (`emit` returns no value): a request can only be
-answered *as another event*. One payload shape for all three emissions, read live from the registry
-so `busy` and `running` come from the same snapshot:
+There are no periodic process-state, output-tail, output-size, or socket-liveness loops:
 
-```json
-{"event":"status","busy":true,"running":2,"session":"<id>","cause":"flip","ts":"<rfc3339>"}
-```
+- Bare children use blocking `Child::wait`.
+- Confined jobs wait for an OS process-death notification, then use mxc's normal blocking
+  reap/cleanup. Unix uses `waitid(WNOWAIT)`; Windows uses a process-handle wait.
+- Foreground exit, pause, and cancellation share one event channel with deadline-only timeouts.
+- Log chunks publish to per-log subscribers for progress updates, the WSL output relay, and the
+  **64 MiB** output cap.
+- Startup readiness, output EOF, and kill grace use channels or condition variables.
+- The deprecated socket watcher pairs a blocking frame receiver with a blocking peer-EOF reader.
 
-`cause` is `flip` (the busy state changed — both directions; flips the emitter has not reached
-yet coalesce into the state they ended at), `request` (a reply to a request) or `session-start` (the
-initial status, published right after the wiring so a subscriber that arrives before the first task
-is not blind).
+Finite connection retries, accept-error backoff, and the one-shot hung-task timer remain. Session
+shutdown kills tracked process trees, and stale logs/scripts are swept after 24 hours.
 
-```js
-pi.events.on('pig-bg-tasks:status', (_ctx, e) => setBusy(e.busy)); // subscribe FIRST
-pi.events.emit('pig-bg-tasks:status.request', {});                 // then ask for the status
-```
+### Oversized commands
 
-**The bus never blocks this plugin.** No path this plugin owns runs a host RPC: a publish (a flip,
-a request, the session-start status) hands a reason to one emitter thread — a mutex-guarded
-*latest-wins* slot, no queue — and returns at once, and only that thread calls `pi.events.emit`. A
-task's start/exit path, `session_start` and the request handler therefore cost a couple of lock ops,
-whatever a foreign listener does. Coalescing is the price: two flips the emitter has not reached yet
-are reported as the state they ended at — a status is a state, not a log, so the newest value is the
-truthful answer either way. Emissions still never fail the caller: a bus error is traced as
-`event_bus_emit_failed` (the `dbg::trace` contract). Wiring: `session_start` arms the bus,
-registers the receive endpoint (closing a previous session's handler first — a reinstall never
-leaves two answering) and the flip listener; `session_shutdown` removes **both** handlers, then
-**drains** the emissions that are pending *and* the one already in flight (bounded at 2 s — a
-listener that never returns cannot hang shutdown; past the bound delivery is best-effort and
-traced), and only then releases the session's retained `Context`. Flips and requests never block
-on host delivery.
+A command that approaches a platform argument ceiling is written to a temporary `.sh` file and run
+as `bash <file>` instead of `bash -c <payload>`:
 
-> **Deprecated:** the link's `op:"watch-tasks"` (see *Delegated children* below) is superseded by
-> this bus. It keeps serving every existing subscriber unchanged, and its ack now carries
-> `"deprecated": true, "use": "pi.events.on('pig-bg-tasks:status')"` so a new subscriber learns it
-> at subscribe time.
+- **Windows:** the joined, quoted `CreateProcessW` command line is measured in UTF-16 units against
+  the 32,767-unit platform limit.
+- **Linux:** the POSIX-quoted line is measured in bytes with headroom below the kernel's 128 KiB
+  per-argument `MAX_ARG_STRLEN`. This covers native Linux and the WSL guest.
 
-## How the sandbox works
+Scripts are created exclusively, use owner-only permissions on Unix, and are removed after spawn
+failure or job exit. Confined read-only jobs receive an explicit grant to read the script. `$0`
+is the script path rather than `bash`, matching normal script-file semantics.
+
+## Sandbox
 
 ### Permission modes
 
-| mode | file effects (mxc per-spawn policy) |
+| Mode | Filesystem behavior |
 |---|---|
-| `read-only` | zero writable roots: writes denied everywhere (workspace, temp dir included); broad reads — the system root (`C:\` on Windows, `/` on macOS) or the explicit broad-read list on Linux (never `/`, mxc#2039), narrowed to roots the user can really read |
-| `workspace-write` (default) | workspace + host temp dir (`%TEMP%` / `$TMPDIR`) + default home dirs (`~/go`, `~/.cargo`, `~/.rustup`, plus `~/AppData/Local/Packages` on Windows) + `extraWritableDirs` writable; the broad read roots read-only; everything else denied on write |
-| `danger-full-access` | bare spawn (explicit escape hatch) — `runner: bypassed`, OS permissions only |
+| `read-only` | No user-defined writable roots. Broad system reads; intended for non-mutating commands. |
+| `workspace-write` (default) | Workspace, temp, and development directories are writable. Broad reads. |
+| `danger-full-access` | No mxc confinement. The command runs bare with normal OS permissions. |
 
-Mode switching is **`/sandbox [mode]`**: with no args it shows the mode, the writable set, resolved
-env, epoch and runner status; switching installs the process-wide override and bumps an epoch — the
-next bash call binds it synchronously.
+Use `/sandbox` to inspect the current mode and `/sandbox <mode>` to change it. Mode changes take
+effect on the next bash call.
 
-### Per-spawn confinement through mxc
+Each confined spawn builds a fresh `ContainerRequest`; there is no persistent container or standing
+grant. Policy is rebound synchronously to the newest mode epoch and cleared on exit. Construction
+or backend failures are fail-closed and return `SANDBOX_UNAVAILABLE` rather than running bare.
 
-Each confined spawn builds its own `ContainerRequest` (`runner::request::build_request` →
-`mxc_sdk::v1::spawn`) and starts a **fresh mxc container** — ProcessContainer on Windows,
-Bubblewrap on Linux, Seatbelt on macOS; there is no long-lived sandbox:
+Linux uses an explicit broad-read root list rather than `/`: a root policy mount would cover
+Bubblewrap's writable `/dev` (mxc#2039). Missing or unreadable roots are removed before spawn.
+Network egress is allowed. Ingress and host loopback are allowed on Windows/macOS and denied on
+Linux.
 
-1. **Filesystem**: `readwrite_paths` = the converged write roots, `readonly_paths` = the broad
-   read roots — the system root on Windows/macOS (`C:\` / `/`), and on **Linux** the explicit
-   broad-read list shared with a Linux guest (`LINUX_GUEST_READONLY_ROOTS`, never `/` — a root
-   mount would cover the sandbox's writable `/dev`, mxc#2039) — each kept only if the invoking
-   user can really read it (missing/unreadable roots are dropped; a file grant is checked by
-   opening it), `denied` empty, `clear_policy_on_exit`.
-2. **Network**: egress allowed everywhere; ingress + host loopback allowed on Windows/macOS and
-   denied on Linux (Bubblewrap's supported posture). There is no outbound network isolation.
-3. **UI**: `disable=false` — no UI restriction (Windows console init needs win32k; a no-op
-   elsewhere).
-4. **Environment**: inherits the default env, plus `LC_ALL` emptied / `LC_MESSAGES=C` (stable denial
-   classification) and the resolved PATH; `GH_TOKEN` is injected in `workspace-write` only
-   (see *Known limits*).
-5. **Engine**: the shell resolved from pig's `shellPath` setting — configured path first on every
-   host, then per platform: Windows `$SHELL` → Git for Windows → `bash` on PATH; Unix `bash` on
-   PATH → `/bin/bash` → `$SHELL` (see [Git Bash](#why-git-bash-needs-a-patch));
-   `timeout_ms=0`, so the extension's own timers govern.
-6. **Tree kill**: bare spawns join a Windows Job object (`KILL_ON_JOB_CLOSE`) or a Unix process
-   group (`kill(-pgid)`) — `bg_stop`, session shutdown, and hard extension death take the whole
-   tree; confined spawns die through the mxc process handle (Windows terminate is immediate; no
-   SIGTERM).
+### Escalation
 
-### Running inside WSL (`run_in_wsl=true`)
+The `bash` tool accepts `sandbox_permissions` (`workspace-write` or `danger-full-access`) and
+`justification`:
 
-On Windows the `bash` tool takes `run_in_wsl=true`: the command runs **inside a WSL distro** under the
-same permission mode. There is exactly one confinement, and it is on the Linux side — the host
-spawns `wsl.exe … sh <bootstrap>` **bare**, and the bootstrap is job setup, not policy:
+- A wider mode is considered only after a real, unconsumed denial of the same subject in this
+  session. Otherwise the fields are ignored and the result explains why.
+- One denial authorizes one retry.
+- Approval uses a **Deny / Allow once** dialog. Headless sessions refuse unless they can relay the
+  request to a parent session.
+- Placeholder `"null"` or blank values are stripped before schema validation.
 
-1. **Everything the job needs is provisioned inside the job** (so inside the job's clock, its log
-   and its kill tree), **before** the cache is consulted: `build-essential pkg-config libssl-dev
-   curl ca-certificates bubblewrap slirp4netns iptables uidmap` through a nested `wsl.exe -u root`
-   — only when something is actually missing — then rustup (minimal profile) when `cargo` is
-   absent, with `$HOME/.cargo/bin` exported onto `PATH`. The guards run first because the release
-   cache is **shared between distros** (it lives under `<configRoot>` on the Windows side): a hit
-   can serve a runnable binary to a distro that has no `bwrap` (confined jobs would fail) and no
-   `cargo` (the job's own `cargo install/check/build` would fail). For **`danger-full-access`**
-   jobs — which run the command unconfined as the distro's user — the bootstrap additionally
-   provisions a **passwordless sudo** (`visudo`-validated `/etc/sudoers.d/pig-wsl-<user>`, installed
-   atomically) when `sudo -n true` fails, so `sudo apt-get install …` works in a job that has no
-   tty to type a password into — no bare `wsl -u root` call ever needed from bash.
-2. **The runner is compiled from source as a release binary** (`cargo build --release`, in
-   `extensions/pig-bg-tasks/core`). Nothing binary ships with the package — `npm pack` carries
-   sources only, and the build IS the distribution. The cost is **paid once per extension
-   version**: the job carries a content hash of `Cargo.toml`, `Cargo.lock` and every
-   `src/**/*.rs` (the cell-key idea applied to this binary), and the bootstrap looks for
-   `<configRoot>/cache/pig-bg-tasks/wsl-runner/<distro>/<key>/pig-wsl-runner` **before any build
-   work** — a hit execs the cached release binary directly (no compile, about a second end to end
-   after the dependency guards); a miss builds, strips and publishes into that entry atomically
-   (the cache keeps the newest three keys, so an upgraded version evicts the old one). Only release
-   binaries run, inside WSL and outside — pig's cell build already produces the release
-   `runner.exe` on the host side.
-3. **The runner applies the same policy**: it builds the very same `ContainerRequest` the host
-   would have built — same mode, same write roots translated to `/mnt/<drive>/…`, `Target::Linux`
-   (POSIX `/bin/sh -c` quoting, Bubblewrap's deny-only ingress) — and spawns through the same
-   `runner::proc` path, so mxc resolves to Bubblewrap inside the distro. `read-only` and
-   `workspace-write` behave exactly as on the host; `danger-full-access` runs bare, as everywhere.
-   Two guest-side contracts make the tools work under that confinement:
-   - **`HOME` and `PATH` are explicit in the request** — mxc's Bubblewrap backend defaults `HOME`
-     to the *working directory* and clears everything else (`--clearenv`), so the runner supplies
-     the distro's real home (from `HOME` or `/etc/passwd`), a `PATH` carrying `$HOME/.cargo/bin`,
-     the identity (`USER`/`LOGNAME`), `LANG`, `WSL_DISTRO_NAME` and the injected `GH_TOKEN`.
-   - **The distro-side write roots mirror the host's defaults**: alongside workspace, host temp
-     and `/tmp`, workspace-write grants `$HOME/.cargo`, `$HOME/.rustup` (created on demand) and
-     `$HOME/go` when present — the host's `default_extra_writable_dirs()` can only name *Windows*
-     home paths, and without these `cargo install/check/build` hits a read-only `$HOME`.
-   - **The guest's read-only roots are an explicit broad-read list, never `/`**
-     (`runner::request::LINUX_GUEST_READONLY_ROOTS` — the same construction a **native Linux
-     host** now uses): a `readonlyPaths: ["/"]` entry is emitted
-     after mxc's standard virtual filesystems and covers the sandbox's writable `/dev`, breaking
-     every `2>/dev/null` with `Permission denied` (microsoft/mxc#2039). The request builder then
-     drops entries the invoking user cannot read (`/root` under mode 700) or that this distro
-     lacks — mxc refuses a grant it cannot delegate — and checks a FILE grant by opening it (a
-     `read_dir` on a file would drop a valid payload-script grant), narrowing fail-safe to what is
-     really readable.
-   - **Over-long commands move into a payload script inside the distro** before the spawn (the
-     same shared fallback native jobs use): past a conservative byte threshold below the kernel's
-     128 KiB `MAX_ARG_STRLEN`, `bash -c <payload>` would die with `E2BIG`, so the payload is written
-     to the guest's temp dir and the spawn becomes `bash <file>`; a read-only job gets an explicit
-     read-only grant for that file (`/tmp` is not in the list), and `Spec.cleanup` unlinks it with
-     the job.
+Nonzero output matching a known permission-denial signature is classified as a sandbox denial and
+recorded for this ladder. Runner/setup failures are reported separately because the command never
+ran. Denial signatures are currently English-only.
 
-The setup phase is unconfined **by design** (it must install a toolchain), and every line of it
-lands in the job log — `bg_output` streams it while the first build runs. Auto-background, the
-5-minute foreground cap, denial classification and the escalation ledger all behave as for native
-jobs. **Aborting the job kills the whole tree**: the Windows job object kills `wsl.exe`, whose WSL
-session teardown takes the bootstrap, the cargo build and the confined command (asserted by
-`tests/wsl_job.rs`, along with the confinement itself).
+### Configuration
 
-Distro: the default one, or `PIG_WSL_DISTRO=<name>`. Paths with no mapping inside WSL (UNC network
-shares) and paths belonging to a *different* distro than the job's are refused fail-closed, and a
-missing `wsl.exe` fails the start with a hint instead of running anything.
+Global configuration lives in `<configRoot>/agent/sandbox.json`, normally
+`~/.pig/agent/sandbox.json`. Project-level files are ignored because the project is model-writable.
 
-### No standing grants (per-call convergence)
+Supported fields:
 
-Each bash call binds the newest mode **epoch** inside its own duration (resolve → validate →
-record); policy is rebuilt per spawn (~37 ms baseline) and cleared on exit — no background thread,
-no persistent container. Failures are causal and fail-closed (`SANDBOX_UNAVAILABLE …` with the real
-cause): never bare, never half-applied. Full invariant list: `core/src/runner/converge.rs`.
+- `mode`
+- `probeTimeoutMs` (default `5000`)
+- `extraWritableDirs` (existing directories only; `~` is expanded)
 
-### Escalation (denial-first, bash only)
+Configuration is read once per process. Corrupt or missing files fall back to defaults. The shell
+is selected by pig's `settings.json` `shellPath`, not by `sandbox.json`.
 
-`sandbox_permissions` (`workspace-write` | `danger-full-access`) + `justification`:
+In `workspace-write`, default writable development directories include `~/go`, `~/.cargo`, and
+`~/.rustup`; Windows also considers `~/AppData/Local/Packages`. Missing candidates are skipped,
+and `extraWritableDirs` adds to the defaults.
 
-- a **strictly wider** request is honored only after a real, unconsumed sandbox denial of the same
-  subject this session — otherwise the fields are **ignored** (the result carries
-  `[sandbox: escalation fields were ignored …]`);
-- one denial buys exactly **one** escalation retry;
-- the approval prompt is **Deny / Allow once** (Deny first); no UI (headless/print/subagent) ⇒
-  fail-closed refusal, nothing executed — **unless the session is a delegated child**
-  (`PIG_PARENT_SESSION` set), in which case the ask rides the parent link and the **parent
-  session** asks its user through its own dialog (see below);
-- placeholder `"null"`/blank values are stripped before schema validation; approval covers one call.
+## Running inside WSL
 
-### Delegated children (the parent link)
+On Windows, `run_in_wsl=true` executes the command in the default WSL distro, or the distro named
+by `PIG_WSL_DISTRO`. Unmappable paths, paths belonging to another distro, and a missing `wsl.exe`
+fail closed.
 
-A delegated child — any process whose environment carries `PIG_PARENT_SESSION`, the session id of
-the session that spawned it (pi-subagents' one provenance marker) — orients to its parent over one
-AF_UNIX socket per session: `<osTempDir>/pig-sandbox-<sessionId>.sock` — the OS temp dir
-(`%TEMP%` / `$TMPDIR`), which both ends already agree on, so no config root has to be shared — on
-every platform (Windows binds a real winsock `AF_UNIX` socket through the `uds_windows` crate). A
-name too long for the platform's `sun_path` cap (a long session id, or a deep `$TMPDIR` — macOS
-leaves 103 usable bytes) falls back to `p<sha256(salt‖sessionId)>.sock`, **salted** so no other
-extension's socket derived from the same id can collide; both ends derive it identically, and only
-an absurdly deep temp dir (below the 8-hex-char minimum) gets no link — refused the same way on
-both sides. That single socket transports
-everything that crosses the link: the policy fetch, the ask relay, the parent's pushed policy
-updates, and the child's subscription to the parent's **task busy state**. Both ends are this extension — and **no new model tools**: the child's approval is asked of
-the parent session's user through the parent session's own dialog.
+There is exactly one confinement layer. The host starts `wsl.exe` bare for setup; the guest runner
+then applies the requested mode through the same core request and process code used by native jobs.
+`read-only` and `workspace-write` use Bubblewrap, while `danger-full-access` runs bare in the guest.
 
-- **parent**: listens from `session_start` under its own **SDK** session id — a session may be a
-  child and a parent at once (nested delegation), so the listener always starts and the client only
-  when the marker is set;
-- **policy mirroring**: the child fetches the parent's policy at session start and adopts it — the
-  **parent's mode is the baseline** (the child's own `sandbox.json` default does not apply) and a
-  local `/sandbox` choice may only *narrow* it, so nothing runs a child wider than its parent; the
-  **parent's extra writable roots replace the child's**. The mirror stays live: whenever the
-  parent's level **widens or narrows**, the parent pushes the new snapshot down the same socket
-  (`op:"policy-update"`) to every child that fetched one, and the child re-baselines in both
-  directions — a frame from any other session is refused, so only the session that spawned the
-  child can move it. An unreachable parent leaves the local policy untouched: a child never
-  *widens* by being unreachable;
-- **task busy-state watch**: `op:"watch-tasks"` subscribes on that same socket — the ack snapshots
-  the parent's current state (`busy` while any of its tasks runs, background or foreground) and
-  every flip afterwards arrives as a `{"event":"task-busy","busy":true|false}` frame on the open
-  connection until the subscriber closes it or the link goes down. **Deprecated — use the status
-  event bus instead** (`pi.events.on('pig-bg-tasks:status')`, above): this op keeps working for
-  existing subscribers and its ack carries `"deprecated": true`. A non-Rust consumer is
-  verified too (`tests/go_watch.rs` runs a generated Go client against it — the Go source is
-  written to the gitignored `pig-tmp/linkwatch/` at run time, never committed);
-- **ask relay**: a headless escalation kicks the ask up instead of failing — the child blocks
-  (≤ 300 s) while the **parent session's user answers the standard Deny-first dialog**, worded
-  exactly like a local escalation (same title builder), so it reads as if it originated there. A
-  dismissed dialog cancels (nothing approved); a headless parent, a dialog error, no listener or a
-  timeout is fail-closed (nothing executes), and a deny's reason reaches the child in the ladder's
-  usual wording (`. The user's reason: …`).
+### Setup and caching
 
-The endpoint name — the parent's session id — is the capability, under the user's own temp
-directory: that is the fat-finger bar of the threat model.
+Before consulting the runner cache, each job checks its required guest tools and installs missing
+packages or rustup. This setup is intentionally unconfined and is included in the job's log and
+lifetime.
 
-### Denial classification (English-only)
+For `danger-full-access`, setup also installs a visudo-validated passwordless sudo rule when
+`sudo -n true` fails, allowing noninteractive package installation. This is an important privilege
+change and is part of that mode's explicit escape-hatch semantics.
 
-Non-zero exit + a signature in the merged log tail ⇒ real denial →
-`[sandbox: file access denied under <mode> mode]` + escalation hint + ledger record. Signatures:
-`access is denied`, `access to the path`, `permission denied`, `operation not permitted`,
-`write-protected`, `read-only file system`.
+`pig-wsl-runner` is compiled from source inside the distro; no guest binary is shipped in the npm
+package. A content-addressed release cache avoids rebuilding unchanged sources. Cached binaries
+are reused only after dependency checks pass, and the cache retains the newest three keys.
 
-A runner failure (the command **never ran**) ⇒ `SANDBOX_UNAVAILABLE …` refusal instead — shell
-unresolvable, or the container spawn itself failed. A missing marker on a localized Windows is a
-classification gap, not a confinement failure.
+### Guest compatibility
 
-### Config — `<configRoot>/agent/sandbox.json`
+The runner supplies the distro's real `HOME`, an appropriate `PATH`, identity variables, and
+workspace-write roots for Cargo/rustup/Go. It uses the same Linux read-only roots and oversized
+script fallback as native Linux. Aborting the Windows job kills `wsl.exe` and the guest process
+tree.
 
-Global only (`~/.pig/agent/sandbox.json`); project-level files are **ignored silently** (the project
-is model-writable). Fields: `mode`, `probeTimeoutMs` (default 5000), `extraWritableDirs` (`~`
-expanded, must exist, warned+dropped if invalid). Corrupt/missing ⇒ defaults. Read once per process
-(restart to pick up changes). The shell comes from pig **`settings.json`** (`shellPath`), not from
-`sandbox.json`.
+## Status event bus
 
-**Default writable dirs** in `workspace-write`: four home-derived extras beyond workspace and
-the host temp dir — `~/go` (default `GOPATH`), `~/AppData/Local/Packages` (per-app package data,
-including mxc's own confinement dirs; Windows-only candidate, absent elsewhere and skipped),
-`~/.cargo` (`CARGO_HOME`: registry caches, extracted crates, `bin` —
-so sandboxed `cargo build` works) and `~/.rustup` (toolchain store). The user folder is resolved at
-runtime (never hardcoded); a missing candidate is skipped silently, and `extraWritableDirs` **adds**
-to these defaults rather than replacing them.
+Other extensions can observe this session's task state through `pi.events`; no socket or
+parent/child relationship is required.
 
-### Known limits (partial enforcement)
+| Channel | Direction | Purpose |
+|---|---|---|
+| `pig-bg-tasks:status` | Emitted by this extension | Busy-state flips, initial session state, and request replies |
+| `pig-bg-tasks:status.request` | Received by this extension | Ask for a current status reply |
 
-- **Reads are unconfined by design** (broad system-root read rule; the threat model is fat-finger
-  writes).
-- **The Windows Credential Manager is blocked inside the container**: `CredReadW`/
-  `CredEnumerateW` return `ERROR_ACCESS_DENIED` for every target, so `gh` (whose token lives only
-  in the keyring) sends no `Authorization` header → 401, and `git credential fill` fails too.
-  Mitigation: `workspace-write` spawns get `GH_TOKEN` in their env (host `GH_TOKEN`/`GITHUB_TOKEN`
-  first, else a host-side keyring read — the pig host process is outside the container, where the
-  vault is readable; on Unix gh's plaintext `hosts.yml` token is honored the same way). Read-only
-  spawns stay tokenless; nothing is fabricated when no token exists.
-- **`ping` (ICMP) fails in the Windows container** (`Unable to contact IP driver` — the driver is
-  not exposed to the AppContainer); native tools otherwise run. Use
-  `powershell -NoProfile -Command "Start-Sleep N"` for long confined tasks there.
-- **No persistent containers**: policy is rebuilt per spawn instead of held for a session.
-- **Confinement needs the host's mxc backend present**: Windows ships it, macOS has Seatbelt
-  built in, Linux needs `bwrap` on PATH (Bubblewrap). A missing/broken backend fails closed with
-  the backend's own cause (`SANDBOX_UNAVAILABLE …`), never bare; the smoke matrix self-skips on
-  such a host. Denial classification is English-only.
+Subscribe before requesting status:
 
-## Why Git Bash needs a patch
+```js
+pi.events.on('pig-bg-tasks:status', (_ctx, e) => setBusy(e.busy));
+pi.events.emit('pig-bg-tasks:status.request', {});
+```
 
-*Windows-only story: on Linux/macOS the shell is native `bash` and the Bubblewrap/Seatbelt
-backends do not share the MSYS runtime — no patch, nothing to install.*
+Every emission has the same payload:
 
-Git Bash (Git for Windows, <https://gitforwindows.org/>) is the usual shell for this extension —
-but it is a **Cygwin/MSYS runtime**: bash and every child it forks share `msys-2.0.dll`'s
-in-memory world (cygheap, named objects, pipes). The sandbox runs that shell inside an **mxc
-ProcessContainer** — an AppContainer whose security model differs from a normal logon session —
-and the stock runtime assumes the latter. Inside the container the stock `msys-2.0.dll` fails in
-three ways (root-caused in the fork's [`STATUS.md`](https://github.com/xoviat/cygwin/blob/mxc/STATUS.md)
-and [`FORK_FAILURES.md`](https://github.com/xoviat/cygwin/blob/mxc/FORK_FAILURES.md)):
+```json
+{
+  "event": "status",
+  "busy": true,
+  "running": 2,
+  "session": "<id>",
+  "cause": "flip",
+  "ts": "<rfc3339>"
+}
+```
 
-1. **World-only object ACEs** — `_everyone_sd` grants access to World (S-1-1-0) only, but
-   AppContainer processes are not covered by "Everyone": opens need an ALL APPLICATION PACKAGES
-   (S-1-15-2-1) ACE. Without it `cygwin_pid()` fails, `fork()` returns 0, and both halves of a
-   pipeline run the same command.
-2. **Named objects and pipes** — absolute NT pipe names and session-namespace objects are denied or
-   invisible in-container (named pipes die with `0xC00000B1`, `echo: write error`).
-3. **Same-address fork vs. the container** — the runtime reserves its cygheap at a fixed address
-   (`0x800000000`), which fails intermittently under the container, and mxc force-relocates images
-   that have not opted into ASLR — breaking Cygwin's same-address fork: children die `0xC0000142`
-   with `fork: retry: Resource temporarily unavailable`.
+`cause` is `flip`, `request`, or `session-start`. Flips may coalesce latest-wins; the payload always
+reports a current registry snapshot, not an event history.
 
-All three are fixed in the winsup layer of **<https://github.com/xoviat/cygwin>** (the Cygwin fork
-carrying the mxc patches) and shipped as a **drop-in `msys-2.0.dll`** — you do not build anything.
+Publishing never runs a host RPC on the task/request path. One emitter thread performs host
+emission, so a foreign listener cannot block job execution. Session reinstall closes the previous
+request subscription. Shutdown removes both handlers and drains pending/in-flight emissions with a
+**2-second bound**, then releases the retained context.
 
-### Install the patched Git Bash
+The socket `watch-tasks` operation remains for compatibility but is deprecated in favor of this
+bus.
 
-1. Install **Git for Windows** (<https://gitforwindows.org/>) — default root `C:\Program Files\Git`.
-2. Download `msys-2.0.dll`, `install.ps1` and `uninstall.ps1` from the latest release
-   (<https://github.com/xoviat/cygwin/releases>, currently **`v0.4.0`**, 2026-11-03; the
-   `cygwin1.dll` / `new-cygwin1.dll` assets are for a Cygwin tree, not needed for Git Bash) into
-   one directory.
-3. From an **elevated** PowerShell in that directory:
+## Delegated children
+
+When `PIG_PARENT_SESSION` identifies a parent session, the extension creates or connects to an
+AF_UNIX socket in the OS temp directory. Overlong socket paths use a salted hash derived from the
+session id.
+
+The parent link supports:
+
+- **Policy mirroring:** the parent's mode is the child's baseline. Local changes may only narrow
+  it, extra writable roots come from the parent, and subsequent parent updates are pushed to the
+  child.
+- **Approval relay:** a headless child can forward an escalation to the parent's Deny-first dialog.
+  A dismiss, denial, unreachable parent, or timeout fails closed.
+- **Legacy busy watching:** `watch-tasks` remains available but is deprecated in favor of the
+  status event bus.
+
+A session can be a child and a parent simultaneously. No additional model-facing tools are added.
+The endpoint name and the user's temp-directory boundary are the capability under this extension's
+non-adversarial threat model.
+
+## Windows Git Bash
+
+Native Linux/macOS bash does not need a runtime patch. Windows Git Bash uses the MSYS runtime,
+whose object permissions, named objects, and same-address fork assumptions conflict with mxc
+ProcessContainer isolation.
+
+Use the patched `msys-2.0.dll` from <https://github.com/xoviat/cygwin>. The fork's
+[`STATUS.md`](https://github.com/xoviat/cygwin/blob/mxc/STATUS.md) and
+[`FORK_FAILURES.md`](https://github.com/xoviat/cygwin/blob/mxc/FORK_FAILURES.md) document the
+runtime issues and fixes.
+
+### Install the patched runtime
+
+1. Install [Git for Windows](https://gitforwindows.org/).
+2. Download `msys-2.0.dll`, `install.ps1`, and `uninstall.ps1` from a
+   [cygwin fork release](https://github.com/xoviat/cygwin/releases) into one directory. The
+   `cygwin1.dll` assets are for a Cygwin installation, not Git Bash.
+3. Run the installer from elevated PowerShell:
 
    ```powershell
    powershell -ExecutionPolicy Bypass -File install.ps1                    # default Git root
-   powershell -ExecutionPolicy Bypass -File install.ps1 -GitRoot 'D:\Git'  # non-default root
+   powershell -ExecutionPolicy Bypass -File install.ps1 -GitRoot 'D:\Git'  # custom Git root
    ```
 
-4. Point pig's `shellPath` (in `settings.json`, NOT `sandbox.json`) at that install's `bash.exe`.
+4. Point pig's `shellPath` at that installation's `bash.exe`.
 
-Notes:
+The installer preserves the stock DLL and enables required ASLR flags. It is safe to rerun for an
+update; `uninstall.ps1` restores the original runtime and flags.
 
-- The script swaps `{usr\bin,bin}\msys-2.0.dll` (originals kept as `msys-2.0.dll.stock`) **and**
-  opts every PE image in the install into ASLR — mandatory under mxc, whose force-relocation of
-  non-ASLR images breaks Cygwin's same-address fork (`0xC0000142`). `-SkipPeFlags` skips the sweep
-  (fine outside the sandbox, not inside it).
-- Safe to re-run as an update; `uninstall.ps1` reverts the DLL and the PE flags from the manifest.
-- Gate in the fork: `tools/final-verify.sh` → `RESULT: 14 passed, 0 failed` ("git bash works inside
-  the mxc sandbox").
+### Transient startup retry
 
-### Built-in retry for transient `0xC0000142` startup failures
+Even with the patched runtime, MSYS can occasionally fail during DLL initialization with
+`0xC0000142` before bash executes the payload. Eligible confined Windows Git Bash jobs therefore
+use a bounded startup retry:
 
-The DLL patch fixes the runtime; the extension additionally protects the **initial startup**
-itself. Even with a healthy runtime, a fresh MSYS process occasionally dies with
-`STATUS_DLL_INIT_FAILED (0xC0000142)` during its own DLL initialization — before bash runs
-anything (observed with Git for Windows `2.98.0.rc0` / MSYS `3.6.12-2fa60dfe`: fresh-container
-soaks failed at iterations 26 and 117, ~223 ms after process creation). Rather than fail the job
-on a failure that ran nothing, a confined **Windows Git Bash** spawn now gets a bounded retry:
+1. A bash-builtin marker is emitted before the payload and scrubbed from the log.
+2. Only a pre-marker `0xC0000142` exit is retried, with at most three fresh attempts.
+3. Output pumps drain before readiness is classified. If readiness is unknown, the payload is not
+   run again automatically.
+4. Failed-attempt logs are retained separately, `BASH_ENV`/`ENV` are suppressed, and a 5-second
+   startup timeout kills the attempt.
 
-- **Handshake first, retry second.** The payload is prefixed with a bash-builtin-only
-  `printf '\036PIG_BASH_READY:<job-token>\036\n' >&2 || exit 96;` — emitted *before* the payload,
-  on stderr (no writable path needed), on the same line (payload line numbers unchanged). The
-  marker-aware stderr pump scrubs it from the log and publishes readiness; only a
-  **pre-marker** `0xC0000142` exit (payload never ran) is retried — at most three attempts, each a
-  fresh spawn with a fresh process/container layout. Once the marker is observed the command is
-  never run again automatically.
-- **Narrow eligibility.** Windows host + confined spawn + ordinary host bash job (not `run_in_wsl=true`)
-  + the resolved shell being Git for Windows' `bash.exe`. Bare (`danger-full-access`), WSL, and
-  every other shell/host take exactly one attempt and never wait.
-- **Order matters.** On a terminal exit both output pumps are drained *before* readiness is
-  classified (a fast command can print the marker and run its payload while the exit watcher wins
-  the race), and an unknown readiness is never retried: at-most-once beats recovery.
-- **Evidence kept, output clean.** A failed attempt's log is renamed to
-  `<log>.startup-failure-<n>.log` (the mxc launcher's diagnostic stays available), the accepted
-  attempt's log holds only its own bytes, and each retry emits one `startup_retry` debug record
-  (log id, attempt, pid, signed + hex status). A 5 s startup timeout kills the tree and returns a
-  startup error rather than leaking an unregistered job; `BASH_ENV`/`ENV` are suppressed for a
-  probed job so an inherited startup hook can never run twice.
+Bare jobs, WSL jobs, non-Windows hosts, and other shells never use this retry. See the
+[startup state machine](extensions/pig-bg-tasks/core/src/runner/proc.rs) and
+[changelog](CHANGELOG.md) for implementation details and test history.
 
-Full design, evidence and test matrix: [`docs/MSYS_DLL_INIT_RETRY.md`](docs/MSYS_DLL_INIT_RETRY.md).
+## Known limits
+
+- **Broad reads are intentional.** The primary policy boundary is writes, not secrecy from a local
+  non-malicious workload.
+- **Windows Credential Manager is unavailable in the container.** In `workspace-write`, `GH_TOKEN`
+  is populated from the host environment, host keyring, or supported Unix gh configuration when
+  available. Read-only jobs remain tokenless.
+- **ICMP `ping` fails in Windows ProcessContainer.** Use a native sleep alternative for long test
+  jobs.
+- **A working mxc backend is required.** Linux needs `bwrap`; a missing or broken backend fails
+  closed.
+- **No persistent containers.** Every confined spawn constructs fresh policy.
+- **Denial classification is English-only.** Localized operating-system errors may not enter the
+  escalation ladder.
+
+## Development
+
+The npm package root contains `package.json`; the extension crate is
+`extensions/pig-bg-tasks/`, and the SDK-free engine is `extensions/pig-bg-tasks/core/`.
+The extension directory name is its registration identity.
+
+`pig-sdk` is declared normally in the extension's `Cargo.toml`. Do not add a shipped `[patch]` for
+it: pig resolves the SDK during cell builds. The repository's `.cargo/config.toml` provides a
+machine-local path patch for plain Cargo commands only.
+
+From the repository root:
+
+```bash
+# Core: 181 unit tests plus the WSL-runner unit test.
+cargo test --manifest-path extensions/pig-bg-tasks/core/Cargo.toml --all-targets
+
+# Extension: 18 units, 14 smoke tests, and 1 Go-client test.
+cargo test --manifest-path extensions/pig-bg-tasks/Cargo.toml --all-targets
+
+# Real WSL integration (four tests; first build may take several minutes).
+cargo test --manifest-path extensions/pig-bg-tasks/Cargo.toml --test wsl_job -- --ignored --nocapture
+
+# Lint and formatting gates.
+cargo clippy --manifest-path extensions/pig-bg-tasks/core/Cargo.toml --all-targets -- -D warnings
+cargo clippy --manifest-path extensions/pig-bg-tasks/Cargo.toml --all-targets -- -D warnings
+cargo fmt --all --manifest-path extensions/pig-bg-tasks/core/Cargo.toml -- --check
+cargo fmt --all --manifest-path extensions/pig-bg-tasks/Cargo.toml -- --check
+```
+
+The WSL tests build the guest runner from source and exercise confinement, tree kill, cached
+execution, and oversized commands in every mode. Native Linux Cargo suites are the supported Linux
+compile gate; a Windows→Linux cross-check is not sufficient because native dependencies such as
+OpenSSL must match the target.
+
+Keep the source tree unchanged during pig package builds because validation includes a content
+hash.
 
 ## License
 
-MIT — see [`LICENSE`](LICENSE) (ported sources MIT; see upstream packages).
+MIT — see [`LICENSE`](LICENSE). Ported sources and upstream packages retain their respective
+notices.
