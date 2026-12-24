@@ -129,9 +129,11 @@ mod tests {
         trace(json!({"phase": "unit-test", "n": 1}));
         trace(json!({"phase": "unit-test", "n": 2}));
         // The log is shared with the link tests (they trace `link_*` from
-        // their serving threads), so assert presence, not position: a
-        // concurrent append may legitimately be the newest record.
-        let t = tail(10);
+        // their serving threads) and with the status seam (a contained
+        // listener panic traces too), so assert presence, not position —
+        // and read the WHOLE file: with concurrent writers the last-10
+        // window can fill up before this test's own records are read.
+        let t = tail(usize::MAX);
         assert!(t.iter().any(|r| r["n"] == 1), "first record present");
         assert!(t.iter().any(|r| r["n"] == 2), "second record present");
         assert!(t.iter().all(|r| r["ts"].is_string()), "ts auto-filled");

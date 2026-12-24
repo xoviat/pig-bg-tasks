@@ -6,6 +6,7 @@
 
 pub mod bash;
 pub mod commands;
+pub mod events;
 pub mod port;
 pub mod resolve;
 pub mod tasks;
@@ -272,6 +273,14 @@ pub fn build() -> Extension {
             extras: cfg.extra_writable_dirs,
         });
         crate::bg::lifecycle::render_status_pill(reg);
+        // ── The status event bus (send + receive endpoints) ──────────
+        // The SUPPORTED way for another extension to watch this session's
+        // task busy state: we emit flips, the session-start status and any
+        // requested status on `pig-bg-tasks:status`, and we listen on
+        // `pig-bg-tasks:status.request` for a request to emit one. This is
+        // the replacement for the link's `op:"watch-tasks"` (deprecated,
+        // still served — see `link::server`).
+        events::install(ctx);
         // Diagnostic marker: the start handler ran to completion. If this
         // extension's runner later dies without a `session_shutdown`, this
         // line is the last thing it wrote and bounds the death window.
@@ -309,6 +318,10 @@ pub fn build() -> Extension {
         // files are removed, and a nested child's inherited policy is
         // dropped with this session's identity.
         crate::link::server::stop_with("session_shutdown");
+        // The bus goes down with the session, AFTER the kill loop above so
+        // the final flips (busy → not busy) are still emitted to whoever
+        // is listening.
+        events::uninstall();
         crate::policy::inherit::clear();
         crate::bg::dbg::trace(serde_json::json!({
             "phase": "ext_session_shutdown_done",

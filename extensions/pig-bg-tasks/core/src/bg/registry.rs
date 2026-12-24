@@ -197,10 +197,12 @@ impl Job {
         }
         // This task just stopped: this session may be idle now. The link's
         // `watch-tasks` subscribers hear about it (a no-op without a link
-        // or a subscriber). Called with NO lock held — the busy-state read
+        // or a subscriber), and so does the event-bus listener (a no-op
+        // without one). Called with NO lock held — the busy-state read
         // locks the registry, and no path may hold a job-state lock while
         // waiting for the registry's (lock order: registry → job state).
         crate::link::server::broadcast_busy();
+        crate::bg::status::notify();
         true
     }
 
@@ -382,9 +384,11 @@ impl Registry {
         }
         // A task just started: this session may be busy now — the link's
         // `watch-tasks` subscribers hear about it (a no-op without a link
-        // or a subscriber). The registry guard above is released first:
-        // the busy-state read takes one (lock order: registry → job state).
+        // or a subscriber), and so does the event-bus listener (a no-op
+        // without one). The registry guard above is released first: the
+        // busy-state read takes one (lock order: registry → job state).
         crate::link::server::broadcast_busy();
+        crate::bg::status::notify();
         job
     }
 

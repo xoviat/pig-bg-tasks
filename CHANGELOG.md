@@ -41,6 +41,61 @@
      `link::*`/`bg::dbg`/`tasklist` failures — reproduced identically on a stashed clean tree, so
      pre-existing and run-order dependent, not this change.)
 
+- **A status event bus other extensions can watch — and the link's `watch-tasks` is deprecated**
+  (`src/ext/events.rs`, `core/src/bg/status.rs`, `core/src/link/server.rs`).
+  1. **Two endpoints on `pi.events`** (shared with every other realm of the session, so any
+     extension listens with no socket, no protocol version and no parent/child relationship):
+     `pig-bg-tasks:status` (SEND — we emit) and `pig-bg-tasks:status.request` (RECEIVE — we `on`).
+     Two, because the bus is fire-and-forget: `emit` returns no value, so a request can only be
+     answered *as another event* — subscribe to the status channel first, emit the request, hear the
+     answer. Any emit on the request channel is answered with the current status
+     (`cause:"request"`), from the emitter thread — the handler itself only publishes, so a
+     requester is never held by another extension's status listener either.
+  2. **One payload for all three emissions**, read live from the registry so `busy` and `running`
+     always come from the same snapshot:
+     `{"event":"status","busy":…,"running":…,"session":…,"cause":"flip"|"request"|"session-start","ts":…}`.
+     `flip` = the busy state changed (both directions); `session-start` = the initial status, so a
+     subscriber that arrives before the first task is not blind. Emissions never fail the caller —
+     a bus error is traced (`event_bus_emit_failed`) and the job is untouched (`dbg::trace`
+     contract).
+  3. **The bus never blocks this plugin.** No path this plugin owns runs a host RPC: `publish`
+     (flip, request, session-start) takes one lock, remembers the reason in a **latest-wins slot —
+     no queue** — wakes ONE emitter thread and returns, and only that thread calls `events.emit`.
+     So a task's start/exit path, `session_start` and the request handler cost a couple of lock ops
+     whatever a foreign listener does. Coalescing is the price: two flips the emitter has not
+     reached yet are reported as the state they ended at — a status is a state, not a log. The
+     emitter starts lazily on the first publish (exactly one thread, claimed under the lock),
+     contains a panicking delivery (traced) instead of dying, and `session_shutdown` DISARMS the
+     bus after the kill loop so the last flips are still delivered before it goes down.
+  4. **The seam lives in core, which stays pig-sdk-free** (it is compiled from source inside WSL):
+     `bg::status` owns the flip rule — read outside every lock, only a change earns a call, a
+     panicking listener is contained and traced rather than unwound into a task's start/exit path —
+     and the registry fires it from the same two sites that fire `link::server::broadcast_busy()`.
+     The listener contract is "return promptly" (it runs inline on that path); the extension's
+     listener is exactly that — a publish, never an emission.
+  5. **Deprecation (kept working, unmistakable)**: `op:"watch-tasks"` serves every existing
+     subscriber exactly as before, but its ack now carries
+     `"deprecated": true, "use": "pi.events.on('pig-bg-tasks:status')"` — a subscriber learns it at
+     subscribe time — the `link_watch_started` trace carries the marker too, the `link` module docs
+     and README mark it deprecated with the replacement, and removal stays a separate change.
+  6. **Tests** (+4 core, +6 extension): the flip rule driven over a local `last` (one call per
+     change, both directions), the wiring (a reinstall starts over, no listener returns before
+     reading the registry, a panicking listener is contained — recorded per thread so a parallel
+     test's job cannot pollute it), the deprecated ack (marker present, `busy` untouched), the
+     endpoint constants, the payload shape under every `cause`, `busy ⇔ running > 0` from one
+     snapshot, and the emitter itself: **publish returns in under 100 ms while a delivery is
+     blocked for 300 ms**, the pending slot is latest-wins rather than a queue (one slot, no third
+     delivery), and a disarmed bus refuses new work. `tests/go_watch.rs` keeps covering the
+     deprecated link path unchanged.
+
+- **Two pre-existing test flakes fixed while wiring the bus** (`core/src/runner/proc.rs`,
+  `core/src/bg/dbg.rs`): the real-Git-Bash handshake test forbade ANY startup archive, which the
+  transient MSYS `0xC0000142` it exists to absorb can legitimately create — it now forbids what
+  actually matters (the payload's output in an archived attempt, i.e. a retry AFTER the payload
+  ran); and `trace_and_tail_roundtrip` read only the last 10 records of a trace file the link and
+  status seams also write, so concurrent writers could push its own records out of the window — it
+  now asserts presence over the whole file.
+
 ## [0.3.10] - 2026-12-19
 
 - **Windows Git Bash: a transient MSYS `STATUS_DLL_INIT_FAILED (0xC0000142)` startup failure no

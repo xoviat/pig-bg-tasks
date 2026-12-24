@@ -114,6 +114,51 @@ fails), and a leftover is swept with the logs after 24 h. Cap 64 MiB with auto-k
 sweeps logs older than 24 h; `session_shutdown` silently kills everything (Job objects guarantee no
 orphans, even on hard extension death).
 
+## Status event bus
+
+The supported way for **another extension** to watch this session's task busy state — no socket, no
+protocol version, no parent/child relationship: `pi.events` is shared with every other realm of the
+session, so any extension (node, python, rust) can listen to it.
+
+| endpoint | direction | carries |
+|---|---|---|
+| `pig-bg-tasks:status` | **we emit** | a busy/not-busy status as the state changes, one status when the session starts, and the answer to a request |
+| `pig-bg-tasks:status.request` | **we listen** | "give me the current status" from another extension — answered on `pig-bg-tasks:status` |
+
+Two endpoints because the bus is fire-and-forget (`emit` returns no value): a request can only be
+answered *as another event*. One payload shape for all three emissions, read live from the registry
+so `busy` and `running` come from the same snapshot:
+
+```json
+{"event":"status","busy":true,"running":2,"session":"<id>","cause":"flip","ts":"<rfc3339>"}
+```
+
+`cause` is `flip` (the busy state changed — both directions; flips the emitter has not reached
+yet coalesce into the state they ended at), `request` (a reply to a request) or `session-start` (the
+initial status, published right after the wiring so a subscriber that arrives before the first task
+is not blind).
+
+```js
+pi.events.on('pig-bg-tasks:status', (_ctx, e) => setBusy(e.busy)); // subscribe FIRST
+pi.events.emit('pig-bg-tasks:status.request', {});                 // then ask for the status
+```
+
+**The bus never blocks this plugin.** No path this plugin owns runs a host RPC: a publish (a flip,
+a request, the session-start status) hands a reason to one emitter thread — a mutex-guarded
+*latest-wins* slot, no queue — and returns at once, and only that thread calls `pi.events.emit`. A
+task's start/exit path, `session_start` and the request handler therefore cost a couple of lock ops,
+whatever a foreign listener does. Coalescing is the price: two flips the emitter has not reached yet
+are reported as the state they ended at — a status is a state, not a log, so the newest value is the
+truthful answer either way. Emissions still never fail the caller: a bus error is traced as
+`event_bus_emit_failed` (the `dbg::trace` contract). Wiring: `session_start` arms the bus and
+registers the receive endpoint and the flip listener; `session_shutdown` disarms it after the
+running tasks are killed, so their last flips are still delivered before it goes down.
+
+> **Deprecated:** the link's `op:"watch-tasks"` (see *Delegated children* below) is superseded by
+> this bus. It keeps serving every existing subscriber unchanged, and its ack now carries
+> `"deprecated": true, "use": "pi.events.on('pig-bg-tasks:status')"` so a new subscriber learns it
+> at subscribe time.
+
 ## How the sandbox works
 
 ### Permission modes
@@ -264,7 +309,9 @@ the parent session's user through the parent session's own dialog.
 - **task busy-state watch**: `op:"watch-tasks"` subscribes on that same socket — the ack snapshots
   the parent's current state (`busy` while any of its tasks runs, background or foreground) and
   every flip afterwards arrives as a `{"event":"task-busy","busy":true|false}` frame on the open
-  connection until the subscriber closes it or the link goes down. A non-Rust consumer is
+  connection until the subscriber closes it or the link goes down. **Deprecated — use the status
+  event bus instead** (`pi.events.on('pig-bg-tasks:status')`, above): this op keeps working for
+  existing subscribers and its ack carries `"deprecated": true`. A non-Rust consumer is
   verified too (`tests/go_watch.rs` runs a generated Go client against it — the Go source is
   written to the gitignored `pig-tmp/linkwatch/` at run time, never committed);
 - **ask relay**: a headless escalation kicks the ask up instead of failing — the child blocks

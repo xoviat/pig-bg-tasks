@@ -20,6 +20,15 @@
 //! a `{"event":"task-busy","busy":…}` frame, pushed by [`broadcast_busy`],
 //! which [`crate::bg::registry`] fires when a task starts or stops. Two
 //! states only, announced absolutely — a duplicate frame is harmless.
+//!
+//! **DEPRECATED:** `watch-tasks` stays fully supported (nothing breaks for
+//! a subscriber that already uses it), but the **status event bus** is the
+//! supported way for another extension to watch this session:
+//! `pi.events.on('pig-bg-tasks:status', …)` for the flips, and
+//! `pi.events.emit('pig-bg-tasks:status.request', …)` to ask for the
+//! current status (see `src/ext/events.rs`). The ack says so
+//! (`"deprecated": true, "use": …`), so a new subscriber learns it at
+//! subscribe time. Removal, if it ever comes, is a separate change.
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -583,6 +592,10 @@ fn dispatch(req: &Value, opts: &ServerOpts) -> Action {
 /// current busy state, and every later flip arrives as an event frame on
 /// this same connection until the peer closes it or the link stops.
 ///
+/// **Deprecated** (the ack carries the marker): the status event bus —
+/// `pig-bg-tasks:status` on `pi.events` — is the supported way to watch
+/// this session. This op keeps working unchanged for existing subscribers.
+///
 /// The subscriber is registered *before* the snapshot is read, so a flip
 /// in that window is already queued behind the ack — and the ack always
 /// reports the newest state the link knows (`last`), which [`push_busy`]
@@ -617,11 +630,27 @@ fn watch_tasks(opts: &ServerOpts) -> Action {
             registered_last.unwrap_or(snapshot)
         }
     };
-    crate::bg::dbg::trace(json!({"phase": "link_watch_started", "busy": busy}));
+    crate::bg::dbg::trace(json!({
+        "phase": "link_watch_started", "busy": busy, "deprecated": true
+    }));
     Action::Watch {
-        ack: ok(json!({"busy": busy})),
+        ack: watch_ack(busy),
         watch: Watch { id, rx },
     }
+}
+
+/// The `watch-tasks` ack: the current busy state **plus the deprecation
+/// marker** — the status event bus (`pig-bg-tasks:status` on `pi.events`,
+/// `src/ext/events.rs`) is the supported way for another extension to
+/// watch this session. The marker rides the ack so a subscriber learns it
+/// at subscribe time; the op itself keeps serving every existing watcher
+/// exactly as before.
+fn watch_ack(busy: bool) -> Value {
+    ok(json!({
+        "busy": busy,
+        "deprecated": true,
+        "use": "pi.events.on('pig-bg-tasks:status')"
+    }))
 }
 
 /// A parent pushed its (now wider or narrower) permission level down this
@@ -1058,6 +1087,24 @@ mod tests {
         // Wake the child's accept loop so its thread drops the listener
         // (and the socket file with it), whatever the counts above were.
         let _ = link::Stream::connect(&child_path);
+    }
+
+    /// The `watch-tasks` ack carries the deprecation marker: a subscriber
+    /// learns AT SUBSCRIBE TIME that the status event bus is the supported
+    /// way to watch this session, while `busy` — the field every existing
+    /// consumer parses — is untouched.
+    #[test]
+    fn watch_ack_is_marked_deprecated_without_changing_busy() {
+        let ack = watch_ack(true);
+        assert_eq!(ack["busy"], true, "the parsed field is unchanged");
+        assert_eq!(ack["deprecated"], true);
+        assert_eq!(ack["use"], "pi.events.on('pig-bg-tasks:status')");
+        assert_eq!(watch_ack(false)["busy"], false, "both states ack the same way");
+        // …and extra fields cannot break a consumer: both the Rust client
+        // and the Go test client read `busy` by name from the JSON object
+        // (a Go `json.Unmarshal` into a struct with `busy` only ignores
+        // everything else, as the JSON spec requires)
+        assert!(ack.get("busy").is_some_and(|b| b.is_boolean()), "busy stays a bool");
     }
 
     /// `watch-tasks` over the socket: the ack snapshots the current busy

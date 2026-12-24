@@ -239,6 +239,12 @@ impl Watch {
 /// then one `task-busy` event frame per flip arrives on this same
 /// connection until the subscriber drops it or the link stops. `Err` = no
 /// listener / refusal (fail-closed, like every other op).
+///
+/// **Deprecated** (the ack says so too): the status event bus is the
+/// supported way to watch a session — `pi.events.on('pig-bg-tasks:status', …)`
+/// for the flips, `pi.events.emit('pig-bg-tasks:status.request', …)` for the
+/// current status (`src/ext/events.rs`). This client keeps working for code
+/// that already uses the link.
 pub fn watch_tasks(session_id: &str) -> Result<Watch, String> {
     let ep = crate::link::endpoint(session_id);
     if !crate::link::fits(&ep) {

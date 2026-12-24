@@ -18,7 +18,10 @@
 //!   `op:"watch-tasks"` subscribes a child to this session's **task busy
 //!   state** — the ack snapshots it (`busy` = a task is running) and every
 //!   later flip arrives as a `task-busy` event on that same connection
-//!   while the link runs.
+//!   while the link runs. **Deprecated:** the status event bus
+//!   (`pi.events.on('pig-bg-tasks:status')`, `src/ext/events.rs`) supersedes
+//!   it — this op keeps serving existing subscribers and its ack carries
+//!   `"deprecated": true`.
 //! - **Child side** ([`client`]): the presence of `PIG_PARENT_SESSION` in
 //!   the environment is what *makes* a session a child — it names the
 //!   immediate parent's session and therefore the endpoint to dial. A

@@ -19,6 +19,7 @@ pub mod notify;
 pub mod output;
 pub mod port;
 pub mod registry;
+pub mod status;
 pub mod ui;
 
 #[cfg(test)]

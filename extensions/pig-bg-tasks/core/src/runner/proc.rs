@@ -1621,10 +1621,19 @@ mod tests {
                 "{mode:?}: the payload ran exactly once: {body:?}"
             );
             assert!(!body.contains("PIG_BASH_READY"), "{mode:?}: marker scrubbed: {body:?}");
-            assert!(
-                !dir.join("job.log.startup-failure-1.log").is_file(),
-                "{mode:?}: a post-handshake nonzero exit is never retried"
-            );
+            // An archive exists only when an attempt died BEFORE the marker
+            // — the documented, safe retry (the transient MSYS
+            // `0xC0000142` this test runs on real Git Bash can hit). What
+            // must never happen is a retry AFTER the payload ran, so the
+            // archived attempt must not carry the payload's output.
+            let archive = dir.join("job.log.startup-failure-1.log");
+            if archive.is_file() {
+                let archived = std::fs::read_to_string(&archive).unwrap_or_default();
+                assert!(
+                    !archived.contains("ONCE_OK"),
+                    "{mode:?}: the payload ran in an attempt that was then retried: {archived:?}"
+                );
+            }
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
