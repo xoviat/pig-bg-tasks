@@ -20,16 +20,19 @@
 //! `MxcProcess::wait` to reap and run the backend's normal cleanup. Kill
 //! therefore stays concurrent with wait without a `try_wait` polling loop.
 //!
-//! **Startup handshake + bounded retry (Windows Git Bash only):** a probed
+//! **Startup handshake + bounded retry (Windows bash inside mxc):** a probed
 //! spec carries a [`StartupProbe`] — bash prints its marker on stderr *before*
 //! the payload, the marker-aware stderr pump scrubs it and publishes
 //! readiness, and [`Handle::start_confined`] retries ONLY a pre-marker
 //! `0xC0000142` (`STATUS_DLL_INIT_FAILED`) exit, up to `max_attempts` fresh
-//! spawns. Once the marker is observed the payload has run and must never be
+//! spawns. Spending that whole budget fails the spawn with a message that
+//! names the minimum Git Bash this extension is tested with (there is no
+//! pre-flight shell gate — see [`crate::runner::shell`]). Once the marker is
+//! observed the payload has run and must never be
 //! run again automatically, so a terminal exit always drains both output
 //! pumps BEFORE readiness is classified (drain-before-classify), and an
 //! unknown readiness is never retried. Unprobed specs — everything outside a
-//! Windows Git Bash confined spawn — keep the original single-attempt,
+//! confined Windows `bash.exe` spawn — keep the original single-attempt,
 //! never-wait behavior byte for byte.
 //!
 //! **Cross-platform note:** the `windows` crate and job-object machinery are
@@ -157,9 +160,10 @@ pub struct Spec {
     /// `Some` = confined spawn through MXC; `None` = bare.
     pub request: Option<ContainerRequest>,
     /// `Some` = pre-start handshake + bounded retry. Set only by
-    /// `src/ext/bash.rs::build_spec`, only for a Windows Git Bash confined
-    /// host job; `None` for every other spawn (bare, WSL, non-Git-Bash
-    /// shells, tests) — which then take exactly one attempt and never wait.
+    /// `src/ext/bash.rs::build_spec`, only for a confined Windows
+    /// `bash.exe` host job; `None` for every other spawn (bare, WSL,
+    /// PowerShell, non-bash shells, tests) — which then take exactly one
+    /// attempt and never wait.
     pub startup: Option<StartupProbe>,
     /// Files this job OWNS and must delete once it exits: the
     /// long-command payload script written by
@@ -428,8 +432,8 @@ impl Handle {
             };
 
             // Unprobed: the original behavior — hand the job over at once and
-            // let the pumps stream in the background. This is every
-            // non-Windows-Git-Bash spawn.
+            // let the pumps stream in the background. This is every spawn
+            // outside a confined Windows `bash.exe` job.
             let Some(probe) = probe else {
                 return Ok(started.into_handle());
             };
@@ -470,6 +474,22 @@ impl Handle {
                         return Ok(started.into_handle());
                     }
                     if !retryable(&exit, probe.is_ready(), attempt, max_attempts) {
+                        // `retryable` is false with a clean `0xC0000142` for
+                        // exactly one reason left — readiness (checked
+                        // again: the drain above may have just published
+                        // it), an error, a kill and any other status all
+                        // return Ok below — the attempt budget is spent.
+                        // Bash never started, so the payload never ran:
+                        // fail HERE and name the fix (the minimum Git Bash
+                        // this extension is tested with) rather than hand
+                        // back a bare status.
+                        if !probe.is_ready()
+                            && exit.err.is_none()
+                            && !exit.killed
+                            && exit.code == DLL_INIT_FAILED
+                        {
+                            return Err(exhausted_startup_error(max_attempts));
+                        }
                         return Ok(started.into_handle());
                     }
                     // Pre-marker `0xC0000142`: keep this attempt's evidence
@@ -728,6 +748,24 @@ fn retryable(exit: &Exit, ready: bool, attempt: u32, max_attempts: u32) -> bool 
         && !exit.killed
         && exit.code == DLL_INIT_FAILED
         && attempt < max_attempts
+}
+
+/// The failure the bounded retry reports when every attempt died with the
+/// pre-marker `0xC0000142`: bash never started inside mxc, so the payload
+/// never ran (fail-closed — there is no handle to hand over). The
+/// actionable cause is named HERE instead of in a pre-flight shell gate:
+/// the usual reason a shell dies during DLL init is one older than the
+/// minimum this extension is tested with.
+fn exhausted_startup_error(max_attempts: u32) -> String {
+    format!(
+        "proc: bash never started inside the sandbox: all {max_attempts} attempts exited with \
+         STATUS_DLL_INIT_FAILED (0xC0000142) before the handshake marker; the command was NOT \
+         executed. This is the MSYS DLL-init failure, and its usual cause is a shell older than \
+         the minimum this extension is tested with: Git for Windows {} or newer (Git Bash is the \
+         tested and supported shell on Windows) — upgrade with `winget upgrade Git.Git` and \
+         retry.",
+        crate::runner::shell::MIN_GIT_BASH_VERSION
+    )
 }
 
 /// Move a failed attempt's CLOSED log aside (`<log>.startup-failure-<n>.log`)
@@ -1154,7 +1192,7 @@ pub(crate) mod testbench {
     }
 
     /// Serialize against every scripted test: a REAL spawn (the end-to-end
-    /// Git Bash test) must not run while a script is installed — it would
+    /// handshake test) must not run while a script is installed — it would
     /// consume a scripted attempt instead of spawning.
     pub(crate) fn serialize() -> ScriptGuard {
         ScriptGuard {
@@ -1531,7 +1569,7 @@ mod tests {
     }
 
     /// A confined spec carrying a probed handshake (what
-    /// `src/ext/bash.rs::build_spec` produces for a Windows Git Bash job).
+    /// `src/ext/bash.rs::build_spec` produces for a Windows bash job).
     fn probe_spec(log: &std::path::Path, marker: Vec<u8>) -> Spec {
         Spec {
             argv: vec!["bash".into(), "-c".into(), "echo hi".into()],
@@ -1678,8 +1716,12 @@ mod tests {
         );
     }
 
+    /// The whole budget spent on the pre-marker `0xC0000142`: three fresh
+    /// attempts, then the spawn FAILS with the message that names the
+    /// minimum Git Bash (the failure is reported where it happens, not as a
+    /// bare status handed to a caller).
     #[test]
-    fn pre_marker_dll_failure_retries_exactly_to_the_budget() {
+    fn pre_marker_dll_failure_spends_the_budget_and_names_the_minimum() {
         let _g = testbench::install(vec![
             testbench::Attempt::failed(),
             testbench::Attempt::failed(),
@@ -1687,13 +1729,18 @@ mod tests {
         ]);
         let dir = log_dir("pi-proc-retry-budget");
         let log = dir.join("job.log");
-        let h = Handle::start(probe_spec(&log, marker("bg-1"))).expect("accepted");
-        let e = h.wait();
-        assert_eq!(
-            e.code, DLL_INIT_FAILED,
-            "the original failure after the budget: {e:?}"
+        // `match`, not `expect_err`: `Handle` carries no `Debug` (and needs
+        // none to prove the refusal).
+        let err = match Handle::start(probe_spec(&log, marker("bg-1"))) {
+            Ok(_) => panic!("a spent budget must fail the spawn"),
+            Err(e) => e,
+        };
+        assert!(err.contains("0xC0000142"), "{err}");
+        assert!(
+            err.contains(crate::runner::shell::MIN_GIT_BASH_VERSION),
+            "the minimum Git Bash is named in the failure: {err}"
         );
-        assert!(!e.killed);
+        assert!(err.contains("NOT executed"), "fail-closed wording: {err}");
         assert_eq!(testbench::remaining(), 0, "three attempts, exactly");
         // the two failed attempts' evidence is archived, not discarded
         assert!(
@@ -1704,11 +1751,11 @@ mod tests {
             dir.join("job.log.startup-failure-2.log").is_file(),
             "attempt 2 archived"
         );
-        // and the accepted attempt's log is clean (no failed-attempt bytes)
+        // the last attempt's own (empty) log stays put
         let body = std::fs::read_to_string(&log).unwrap_or_default();
         assert!(
             body.is_empty(),
-            "accepted attempt log must be its own: {body:?}"
+            "the last attempt's log must be its own: {body:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1850,7 +1897,7 @@ mod tests {
 
     #[test]
     fn an_unprobed_spec_never_waits() {
-        // Everything outside Windows Git Bash: one attempt, no handshake
+        // Everything outside a Windows bash job: one attempt, no handshake
         // wait, byte-for-byte the old behavior.
         let _g = testbench::install(vec![testbench::Attempt::running()]);
         let dir = log_dir("pi-proc-retry-unprobed");
@@ -1903,28 +1950,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The Git Bash path on this host, or `None` when this machine cannot
-    /// run the handshake at all (no Git Bash / no shell) — a test then skips
-    /// instead of failing, because the probe only exists for Windows Git
-    /// Bash confined spawns.
+    /// The bash path a probed Windows job would take, or `None` when this
+    /// machine cannot run the handshake at all (no shell, or a shell that
+    /// is not a `bash.exe`) — a test then skips instead of failing, because
+    /// the probe only exists for confined Windows `bash.exe` spawns.
     #[cfg(windows)]
-    fn git_bash_or_skip() -> Option<String> {
+    fn bash_or_skip() -> Option<String> {
         let shell = crate::runner::shell::resolve().ok()?;
-        crate::runner::gitbash::is_git_bash(&shell).then_some(shell)
+        crate::runner::shell::is_bash_exe(&shell).then_some(shell)
     }
 
-    /// End-to-end on a Windows host that has Git Bash: the payload's own
+    /// End-to-end on a Windows host that has a `bash.exe`: the payload's own
     /// `printf` must produce exactly our marker bytes, the pump must scrub
     /// them, and the job must be returned handshaken. Skipped (not failed)
-    /// without Git Bash or without a working mxc backend — the probe only
-    /// exists for Windows Git Bash confined spawns.
+    /// without a `bash.exe` or without a working mxc backend — the probe only
+    /// exists for confined Windows bash spawns.
     #[cfg(windows)]
     #[test]
-    fn git_bash_handshake_end_to_end() {
+    fn bash_handshake_end_to_end() {
         // No scripted attempt may be in flight while this spawns for real.
         let _lock = testbench::serialize();
-        let Some(shell) = git_bash_or_skip() else {
-            eprintln!("SKIP: Git Bash not available on this host");
+        let Some(shell) = bash_or_skip() else {
+            eprintln!("SKIP: no bash.exe available on this host");
             return;
         };
         let dir = log_dir("pi-proc-retry-e2e");
@@ -1977,10 +2024,10 @@ mod tests {
     /// confined modes (read-only and workspace-write).
     #[cfg(windows)]
     #[test]
-    fn git_bash_handshake_keeps_a_nonzero_status_and_never_retries() {
+    fn bash_handshake_keeps_a_nonzero_status_and_never_retries() {
         let _lock = testbench::serialize();
-        let Some(shell) = git_bash_or_skip() else {
-            eprintln!("SKIP: Git Bash not available on this host");
+        let Some(shell) = bash_or_skip() else {
+            eprintln!("SKIP: no bash.exe available on this host");
             return;
         };
         for mode in [
@@ -2030,7 +2077,7 @@ mod tests {
             );
             // An archive exists only when an attempt died BEFORE the marker
             // — the documented, safe retry (the transient MSYS
-            // `0xC0000142` this test runs on real Git Bash can hit). What
+            // `0xC0000142` a Git Bash spawn can hit). What
             // must never happen is a retry AFTER the payload ran, so the
             // archived attempt must not carry the payload's output.
             let archive = dir.join("job.log.startup-failure-1.log");
@@ -2049,10 +2096,10 @@ mod tests {
     /// no pipe deadlock, no lost bytes, marker still scrubbed.
     #[cfg(windows)]
     #[test]
-    fn git_bash_handshake_survives_a_large_payload() {
+    fn bash_handshake_survives_a_large_payload() {
         let _lock = testbench::serialize();
-        let Some(shell) = git_bash_or_skip() else {
-            eprintln!("SKIP: Git Bash not available on this host");
+        let Some(shell) = bash_or_skip() else {
+            eprintln!("SKIP: no bash.exe available on this host");
             return;
         };
         let dir = log_dir("pi-proc-large");

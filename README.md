@@ -28,7 +28,7 @@ protection against accidental writes by a non-malicious model, not adversarial s
 
 | Platform | Execution and confinement | Validation |
 |---|---|---|
-| Windows | ProcessContainer; Git Bash ≥ v2.98.0-rc0.windows.1; PowerShell 5.1 (`pwsh` fallback); job-object tree kill | Smoke matrix and WSL integration |
+| Windows | ProcessContainer; Git Bash (tested minimum v2.98.0-rc0.windows.1); PowerShell 5.1 (`pwsh` fallback); job-object tree kill | Smoke matrix and WSL integration |
 | Linux | Bubblewrap; native bash; process-group tree kill | Native Linux suites and real WSL integration tests |
 | macOS | Seatbelt; native bash; process-group tree kill | Verified by inspection |
 
@@ -53,8 +53,9 @@ tool names. Warm the cell with `--validate-only` before timed runs; a cold build
 minutes.
 
 **Windows requirement:** Git for Windows **v2.98.0-rc0.windows.1** or newer. Git Bash is the only
-supported shell there, and the installed version is checked at runtime before any command runs —
-see [Windows Git Bash](#windows-git-bash).
+shell this extension is tested and officially supported with there — nothing gates on it before a
+spawn, but a shell that cannot start is reported with that minimum version — see
+[Windows Git Bash](#windows-git-bash).
 
 ## Tools and job behavior
 
@@ -90,7 +91,7 @@ refused fail-closed, never silently ignored).
   reports its real code (what `bash` reports) instead of collapsing to `1`, a failed cmdlet or
   unknown command reports `1`, and an explicit `exit N` in the command is untouched.
 - **Fail-closed:** a host with no PowerShell refuses the call before anything runs —
-  `SANDBOX_UNAVAILABLE` for a confined job, exactly like a missing Git Bash.
+  `SANDBOX_UNAVAILABLE` for a confined job, exactly like a host with no `bash`.
 
 ### Foreground and concurrency rules
 
@@ -198,7 +199,9 @@ Supported fields:
 
 Configuration is read once per process. Corrupt or missing files fall back to defaults. The shell
 is selected by pig's `settings.json` `shellPath`, not by `sandbox.json` — and on Windows that
-`shellPath` must be a Git for Windows `bash.exe` (see [Windows Git Bash](#windows-git-bash)). The
+`shellPath` should name a Git for Windows `bash.exe`: Git Bash is the only shell tested and
+officially supported there, and the WSL launcher (`%SystemRoot%\System32\bash.exe`) is refused
+with its own error (see [Windows Git Bash](#windows-git-bash)). The
 `powershell` tool does not read `shellPath`; it resolves PowerShell in its own fixed order (see
 [The `powershell` tool](#the-powershell-tool-windows)).
 
@@ -308,32 +311,36 @@ Windows Git Bash uses the MSYS runtime, whose object permissions, named objects,
 fork assumptions conflict with mxc ProcessContainer isolation. Native Linux/macOS bash is not
 affected.
 
-### Minimum version
+**Only Git for Windows' Git Bash is tested and officially supported as the Windows shell.** It is
+what the smoke matrix and the WSL integration suite run, and it is what `shellPath` should name.
 
-**Git for Windows v2.98.0-rc0.windows.1 or newer is a hard requirement on Windows.** Git Bash is
-the only shell this extension runs there: `shellPath`, `$SHELL`, the standard Git for Windows
-locations and `bash` on `PATH` are each accepted only when they resolve to a Git for Windows
-`bash.exe`, and any other shell (MSYS2, Cygwin, the WSL launcher, `brush.exe`) is refused.
+### How the shell is chosen (no pre-flight gate)
 
-The requirement is enforced at runtime, not only documented. Shell resolution runs that
-installation's own `git --version` once per process and compares it with `2.98.0-rc0.windows.1`.
-A Git Bash that is older, one whose version cannot be read or parsed, and a host with no Git Bash
-at all each refuse the command with a message that names the version involved. Upgrade from
-<https://gitforwindows.org/> or with `winget upgrade Git.Git`, then restart the session so the
-version is probed again.
+Resolution picks the first candidate that exists, in this order: `shellPath`, `$SHELL`, the
+standard Git for Windows locations (so a `PATH` hit can never shadow an installed Git Bash), then
+`bash` on `PATH`. Nothing checks *which* bash that is, or how old it is, before the spawn:
 
-`shellPath` may point at a Git for Windows `bash.exe` in any location, including a custom root, but
-it must be Git Bash: a configured shell that is not Git Bash is an error rather than a fallback
-trigger.
+- A shell that cannot start is caught by the [startup retry](#transient-startup-retry) below,
+  whose failure names **Git for Windows v2.98.0-rc0.windows.1** — the minimum this extension is
+  tested with — so the fix travels with the error instead of blocking a call in advance. Upgrade
+  from <https://gitforwindows.org/> or with `winget upgrade Git.Git`.
+- The one candidate refused outright is the **WSL launcher**
+  (`%SystemRoot%\System32\bash.exe`): a command through it would run inside a distro, past this
+  extension's policy, so it fails with its own message that names `run_in_wsl=true` as the
+  supported way to run in WSL.
+- A host with no `bash` at all fails with one clean error naming every candidate.
+
+`shellPath` may point at a Git for Windows `bash.exe` in any location, including a custom root.
 
 `run_in_wsl=true` is unaffected: those jobs never resolve a host shell (`wsl.exe` starts them and
-the guest runner uses the distro's own `bash`), so this gate applies only to commands that run on
+the guest runner uses the distro's own `bash`), so this applies only to commands that run on
 the Windows host.
 
 ### Transient startup retry
 
 MSYS can occasionally fail during DLL initialization with `0xC0000142` before bash executes the
-payload. Eligible confined Windows Git Bash jobs therefore use a bounded startup retry:
+payload. Eligible confined Windows bash jobs — a `bash.exe`, inside mxc — therefore use a bounded
+startup retry:
 
 1. A bash-builtin marker is emitted before the payload and scrubbed from the log.
 2. Only a pre-marker `0xC0000142` exit is retried, with at most three fresh attempts.
@@ -341,8 +348,10 @@ payload. Eligible confined Windows Git Bash jobs therefore use a bounded startup
    run again automatically.
 4. Failed-attempt logs are retained separately, `BASH_ENV`/`ENV` are suppressed, and a 5-second
    startup timeout kills the attempt.
+5. When all three attempts die before the marker, the spawn fails with an error that names the
+   minimum Git Bash (v2.98.0-rc0.windows.1) and how to upgrade it — the command was not executed.
 
-Bare jobs, WSL jobs, and non-Windows hosts never use this retry. See the
+Bare jobs, WSL jobs, PowerShell jobs, and non-Windows hosts never use this retry. See the
 [startup state machine](extensions/pig-bg-tasks/core/src/runner/proc.rs) and
 [changelog](CHANGELOG.md) for implementation details and test history.
 
@@ -374,7 +383,7 @@ machine-local path patch for plain Cargo commands only.
 From the repository root:
 
 ```bash
-# Core: 188 unit tests plus the WSL-runner unit test.
+# Core: 183 unit tests plus the WSL-runner unit test.
 cargo test --manifest-path extensions/pig-bg-tasks/core/Cargo.toml --all-targets
 
 # Extension: 25 units and 14 smoke tests.

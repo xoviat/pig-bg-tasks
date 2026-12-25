@@ -5,7 +5,8 @@
 //! Sections translate the Go smoke suite's spawn/confine/write/deny themes
 //! plus §6's *inverted* assertions (profile write now denied, schannel now
 //! succeeds). Machine-class claims: the matrix needs a usable shell (host
-//! resolution — Git Bash on Windows, `bash` on Unix) and — on
+//! resolution — a `bash.exe` on Windows, Git for Windows first, `bash` on
+//! Unix) and — on
 //! non-Windows hosts — a working mxc backend (Bubblewrap needs `bwrap` on
 //! PATH; Seatbelt ships with macOS), probed once; without either the sections
 //! skip with a notice instead of failing. Windows-only sections (schannel,
@@ -25,7 +26,7 @@ struct Fixture {
     /// Confined workspace (a granted read-write root).
     ws: PathBuf,
     logs: PathBuf,
-    /// Native shell (host resolution: Git Bash on Windows, `bash` on Unix).
+    /// Native shell (host resolution: a `bash.exe` on Windows, `bash` on Unix).
     shell: String,
     /// `ubin<sep>host PATH` — busybox applets first (E3-bis userland).
     path: String,
@@ -155,8 +156,9 @@ fn user_home() -> Option<PathBuf> {
 }
 
 /// The native shell under test: exactly what the extension itself resolves
-/// (Git Bash on Windows — the only shell it accepts there — and `bash` on
-/// Unix), so the matrix never runs a shell the extension would refuse.
+/// (a `bash.exe` on Windows — Git for Windows first, never the WSL launcher
+/// — and `bash` on Unix), so the matrix never runs a shell the extension
+/// would refuse.
 fn native_shell() -> Option<String> {
     pig_bg_tasks::runner::shell::reset_shell_cache();
     pig_bg_tasks::runner::shell::set_configured_shell("");

@@ -136,8 +136,8 @@ pub fn build() -> Extension {
         }
         // The configured bash: settings' shellPath wins over every fallback
         // (pi core's documented resolution order), so the host's configured
-        // shell runs commands — and on Windows only a Git Bash shellPath is
-        // accepted at all (shell.rs enforces it, with the minimum version).
+        // shell runs commands — on Windows the WSL launcher is refused with
+        // its own error, and Git Bash is what is tested there (shell.rs).
         let configured = ctx
             .get_settings()
             .ok()

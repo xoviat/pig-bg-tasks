@@ -47,6 +47,29 @@
      BOM, and Windows end-to-end runs — bare output, the exit-code matrix, the `.ps1` fallback,
      and a confined spawn.
 
+- **The pre-flight Git Bash gate is gone; the failure now carries the version**
+  (`core/src/runner/gitbash.rs` (deleted), `core/src/runner/{shell,proc,mod}.rs`, `src/ext/bash.rs`).
+  1. **`gitbash.rs` is deleted with its gate.** The structural `is_git_bash` check, the
+     one-per-process `git --version` probe (`require`) and `git_bash_required` no longer exist.
+     Shell resolution takes the first candidate that exists — `shellPath`, `$SHELL`, the standard
+     Git for Windows locations (still ahead of PATH, so an installed Git Bash is never shadowed),
+     `bash` on `PATH` — without asking which bash it is or how old it is before spawning.
+  2. **The minimum version is named where it matters instead.** Eligibility for the
+     `0xC0000142` startup retry is now exactly "a `bash.exe`, on Windows, inside mxc"
+     (`shell::is_bash_exe`; the call site is already the confined branch), and when all three
+     attempts die before the marker the spawn FAILS with an error naming Git for Windows
+     `2.98.0-rc0.windows.1` (`shell::MIN_GIT_BASH_VERSION`) and the upgrade command, rather than
+     handing back a bare `0xC0000142` status. Readiness published during the final drain still
+     returns the job normally.
+  3. **The WSL launcher is refused with its own error.** `%SystemRoot%\\System32\\bash.exe` would
+     run the command inside a distro, past this extension's policy, so resolution errors on it —
+     never silently skips it — naming `run_in_wsl=true` as the supported way to run in WSL. Any
+     other bash may resolve and is then reported by the retry if it cannot start: **only Git Bash
+     is tested and officially supported** (README, §Windows Git Bash).
+  4. **Tests:** the structural eligibility test became a `bash.exe`-name test, the
+     configured-shell test now asserts there is no gate, the WSL-launcher refusal has its own
+     test, and the budget-exhausted test asserts the failure names the minimum version.
+
 ## [0.5.0] - 2026-12-24
 
 - **The deprecated `watch-tasks` socket machinery is gone** (`core/src/link/{server,client,mod}.rs`,

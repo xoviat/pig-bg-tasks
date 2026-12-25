@@ -3,17 +3,27 @@
 //! first on every platform; on Unix `bash` on PATH first (this tool's
 //! payloads are bash scripts — a non-bash `$SHELL` must not silently become
 //! the engine), the fixed `/bin`/`/usr/local/bin` locations, then `$SHELL`
-//! last. On Windows **Git Bash is the only accepted shell**: every candidate
-//! (`shellPath`, `$SHELL`, the standard Git for Windows locations, `bash` on
-//! PATH) must resolve to a Git for Windows `bash.exe`, and it must be at
-//! least [`crate::runner::gitbash::MIN_GIT_BASH_VERSION`] — both gates live
-//! in the candidate loop below and are checked once per resolved path.
-//! Cached per process.
+//! last. On Windows the order is `shellPath`, `$SHELL`, the standard Git
+//! for Windows locations, then `bash` on PATH — Git for Windows' Git Bash is
+//! what this extension is TESTED with, and the standard locations sit ahead
+//! of PATH precisely so a PATH hit never shadows it — but nothing is gated on
+//! it up front: a shell that cannot start is caught by the startup retry,
+//! whose exhausted failure names [`MIN_GIT_BASH_VERSION`]. One candidate IS
+//! refused outright, with its own error: the WSL launcher
+//! (`%SystemRoot%\System32\bash.exe`), which would run the command inside a
+//! distro, past this extension's policy. Cached per process.
 
 use std::path::Path;
 use std::sync::Mutex;
 
 use crate::runner::ERR_SHELL_UNAVAILABLE;
+
+/// The oldest Git for Windows this extension is tested and supported with.
+/// Deliberately NOT enforced before a spawn: a too-old (or non-Git-Bash)
+/// shell fails at launch instead, and the exhausted startup-retry failure
+/// names this version — the fix travels with the error rather than blocking
+/// a call that might have worked.
+pub const MIN_GIT_BASH_VERSION: &str = "2.98.0-rc0.windows.1";
 
 static CONFIGURED: Mutex<String> = Mutex::new(String::new());
 static RESOLVED: Mutex<Option<String>> = Mutex::new(None);
@@ -44,9 +54,8 @@ pub fn resolve() -> Result<String, String> {
     let mut candidates: Vec<String> = Vec::new();
     let configured = configured_shell();
     if !configured.is_empty() {
-        // Explicit user choice wins outright — on Windows it still has to BE
-        // Git Bash (enforced in the candidate loop: a non-Git-Bash
-        // shellPath is an error, not a fallback trigger).
+        // Explicit user choice wins outright — on Windows it still may not
+        // be the WSL launcher (refused in the candidate loop below).
         candidates.push(configured.clone());
     }
     if cfg!(windows) {
@@ -93,20 +102,16 @@ pub fn resolve() -> Result<String, String> {
         if p.is_file() {
             #[cfg(windows)]
             {
-                // Git Bash is the ONLY supported Windows shell: a shellPath
-                // that names another shell is an error the user must fix,
-                // while a `$SHELL`/PATH accident is skipped in favor of the
-                // standard Git for Windows locations below it in the order.
-                if !crate::runner::gitbash::is_git_bash(&c) {
-                    if c == configured {
-                        return Err(crate::runner::gitbash::git_bash_required(&c));
-                    }
-                    continue;
+                // The WSL launcher is not a shell for this tool: a command
+                // through it would run inside a distro, past this
+                // extension's policy (a Windows confinement cannot reach
+                // into the VM). REFUSED — never silently skipped: a shell
+                // the caller named must not be swapped for a different one,
+                // and a PATH hit must not be quietly ignored either.
+                // `run_in_wsl=true` is the supported way to run in WSL.
+                if is_wsl_launcher(&c) {
+                    return Err(wsl_launcher_refused(&c));
                 }
-                // …and it must be new enough. Enforced here — the single
-                // choke point every spawn, the status line and the sandbox
-                // verdict chain resolve through (verdict cached per path).
-                crate::runner::gitbash::require(&c)?;
             }
             // Go: EvalSymlinks-else-Clean shape, but dunce-cleaned (no `\\?\`
             // prefix in user-visible shell paths).
@@ -116,6 +121,49 @@ pub fn resolve() -> Result<String, String> {
         }
     }
     Err(ERR_SHELL_UNAVAILABLE.to_string())
+}
+
+/// Is `path` a Windows `bash.exe` — the shape the MSYS startup handshake
+/// instruments (its payload prefix is bash-builtin-only, and the call site
+/// is already the confined/mxc branch)? A file-name check on purpose: it
+/// does NOT care which bash it is or how new it is — that is
+/// [`MIN_GIT_BASH_VERSION`]'s story, told when a launch actually fails.
+pub fn is_bash_exe(path: &str) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().eq_ignore_ascii_case("bash.exe"))
+        .unwrap_or(false)
+}
+
+/// Is `path` the WSL launcher — `%SystemRoot%\System32\bash.exe`?
+#[cfg(windows)]
+fn is_wsl_launcher(path: &str) -> bool {
+    let Ok(root) = std::env::var("SystemRoot") else {
+        return false;
+    };
+    let launcher = Path::new(&root).join("System32").join("bash.exe");
+    // Separators unified so a candidate written with `/` still matches the
+    // launcher built with `\`; case-insensitive, as every Windows path is.
+    fn norm(p: &str) -> String {
+        p.replace('/', "\\")
+    }
+    norm(path).eq_ignore_ascii_case(&norm(&launcher.to_string_lossy()))
+}
+
+/// The refusal for the WSL launcher — it names both fixes: a real shell,
+/// or the supported way to run inside WSL.
+#[cfg(windows)]
+fn wsl_launcher_refused(path: &str) -> String {
+    format!(
+        "REFUSED: `{path}` is the Windows Subsystem for Linux launcher, not a shell this \
+         extension can run commands in — the command would execute inside a distro, past this \
+         extension's policy. Point shellPath at Git Bash (Git for Windows' Git Bash is the tested \
+         and supported shell on Windows), or use run_in_wsl=true for a command inside WSL. The \
+         command was NOT executed."
+    )
 }
 
 /// `exec.LookPath("bash")` (PATH-only; PATHEXT-aware on Windows, executable
@@ -186,7 +234,6 @@ mod tests {
 
     /// Unix parity: an existing configured path wins outright, and a
     /// configured-but-missing path falls through to the next candidate.
-    /// Windows has its own rule — `shellPath` must name Git Bash.
     #[cfg(not(windows))]
     #[test]
     fn configured_shell_wins_over_everything() {
@@ -220,14 +267,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Windows: an explicit `shellPath` that is not Git Bash is refused —
-    /// Git Bash is the only supported shell there, so a wrong shellPath is an
-    /// error to fix rather than a fallback trigger. A configured-but-missing
-    /// path still falls through (candidates stay stat-gated).
+    /// Windows: there is no Git Bash gate anymore — an existing configured
+    /// `shellPath` wins outright whatever it names (only the WSL launcher
+    /// is refused, separately), and a configured-but-missing path falls
+    /// through to the next candidate, exactly as on Unix.
     #[cfg(windows)]
     #[test]
-    fn configured_shell_must_be_git_bash() {
-        use crate::runner::gitbash::MIN_GIT_BASH_VERSION;
+    fn configured_shell_is_accepted_without_a_git_bash_gate() {
         let _t = ENV_MU.lock().unwrap_or_else(|e| e.into_inner());
         reset_shell_cache();
         let dir = std::env::temp_dir().join("pi-shell-cfg");
@@ -235,10 +281,15 @@ mod tests {
         let exe = dir.join("bash.exe");
         std::fs::write(&exe, b"MZ").unwrap();
         set_configured_shell(&exe.to_string_lossy());
-        let err = resolve().unwrap_err();
-        assert!(err.contains("not Git Bash"), "{err}");
-        assert!(err.contains(MIN_GIT_BASH_VERSION), "{err}");
+        let got = resolve().expect("an existing configured shell wins, Git Bash or not");
+        assert!(got.replace('\\', "/").ends_with("bash.exe"), "{got}");
+        assert!(
+            !got.contains("\\\\?\\"),
+            "no verbatim prefix in shell paths: {got}"
+        );
 
+        // a configured-but-missing path falls through (candidates stay
+        // stat-gated; no version probe runs before the stat)
         set_configured_shell("C:\\custom\\missing\\bash.exe");
         match resolve() {
             Ok(p) => assert_ne!(
@@ -246,30 +297,68 @@ mod tests {
                 "c:\\custom\\missing\\bash.exe",
                 "missing file wins"
             ),
-            Err(e) => assert!(
-                e == ERR_SHELL_UNAVAILABLE || e.contains(MIN_GIT_BASH_VERSION),
-                "clean failure: {e}"
-            ),
+            Err(e) => assert_eq!(e, ERR_SHELL_UNAVAILABLE),
         }
         set_configured_shell("");
         reset_shell_cache();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The WSL launcher is refused with its own error — it would run the
+    /// command inside a distro, past this extension's policy. Machine-class:
+    /// needs `%SystemRoot%\System32\bash.exe` to exist (a host without WSL
+    /// has nothing to refuse here).
+    #[cfg(windows)]
+    #[test]
+    fn the_wsl_launcher_is_refused_with_its_own_error() {
+        let _t = ENV_MU.lock().unwrap_or_else(|e| e.into_inner());
+        reset_shell_cache();
+        let Ok(root) = std::env::var("SystemRoot") else {
+            return;
+        };
+        let launcher = Path::new(&root).join("System32").join("bash.exe");
+        if !launcher.is_file() {
+            eprintln!("SKIP: no WSL launcher on this host");
+            return;
+        }
+        set_configured_shell(&launcher.to_string_lossy());
+        let err = resolve().expect_err("the WSL launcher must never become the shell");
+        assert!(err.starts_with("REFUSED"), "{err}");
+        assert!(err.contains("Subsystem for Linux"), "{err}");
+        assert!(err.contains("run_in_wsl"), "the supported way out: {err}");
+        assert!(err.contains("Git Bash"), "the supported shell: {err}");
+        assert!(err.contains("NOT executed"), "fail-closed: {err}");
+        set_configured_shell("");
+        reset_shell_cache();
+    }
+
+    /// The handshake eligibility predicate: a `bash.exe` name on Windows
+    /// only — nothing about which bash it is or how old (that story is told
+    /// by the exhausted-retry failure, [`MIN_GIT_BASH_VERSION`]).
+    #[test]
+    fn only_a_windows_bash_exe_is_handshake_eligible() {
+        if cfg!(windows) {
+            assert!(is_bash_exe(r"C:\Program Files\Git\bin\bash.exe"));
+            assert!(is_bash_exe(r"C:\msys64\usr\bin\BASH.EXE"));
+            assert!(!is_bash_exe(r"C:\Program Files\Git\cmd\git.exe"));
+            assert!(!is_bash_exe(r"C:\tools\zsh.exe"));
+            assert!(!is_bash_exe("/usr/bin/bash"), "a Unix path is not a .exe");
+        } else {
+            assert!(!is_bash_exe(r"C:\Program Files\Git\bin\bash.exe"));
+            assert!(!is_bash_exe("/usr/bin/bash"));
+        }
+    }
+
     #[test]
     fn resolve_finds_something_on_this_host_or_fails_cleanly() {
-        use crate::runner::gitbash::MIN_GIT_BASH_VERSION;
         let _t = ENV_MU.lock().unwrap_or_else(|e| e.into_inner());
         reset_shell_cache();
         set_configured_shell("");
         match resolve() {
             Ok(p) => assert!(!p.is_empty()),
-            // no shell, no Git Bash, or a Git Bash below the minimum: all of
-            // them fail cleanly with a message that says which
-            Err(e) => assert!(
-                e == ERR_SHELL_UNAVAILABLE || e.contains(MIN_GIT_BASH_VERSION),
-                "clean failure: {e}"
-            ),
+            // no bash anywhere: one clean failure that names the candidates
+            // (and, on Windows, the supported shell to install)
+            Err(e) => assert_eq!(e, ERR_SHELL_UNAVAILABLE, "clean failure: {e}"),
         }
     }
 

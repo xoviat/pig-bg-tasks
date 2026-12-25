@@ -54,7 +54,7 @@ pub const MAX_FOREGROUND_TIMEOUT_SECS: u64 = 5 * 60;
 /// exist at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Flavor {
-    /// The `bash` tool: every platform (Git Bash on Windows).
+    /// The `bash` tool: every platform (a `bash.exe` on Windows).
     Bash,
     /// The `powershell` tool: Windows only — registered under `cfg(windows)`
     /// in `src/ext/mod.rs`.
@@ -498,12 +498,12 @@ fn build_spec(
         .to_string());
     }
 
-    // Pre-start handshake + bounded retry for a Windows Git Bash job — the
-    // ONLY place that decides eligibility (docs/MSYS_DLL_INIT_RETRY.md):
-    // confined host spawn, `[shell, -c, payload]` shape (this is exactly the
-    // argv built above), and this host's Git Bash. Everything else — bare,
-    // WSL, PowerShell, non-Windows hosts, any other shell — keeps the
-    // plain payload and a single attempt.
+    // Pre-start handshake + bounded retry for a confined Windows bash job —
+    // the ONLY place that decides eligibility (docs/MSYS_DLL_INIT_RETRY.md):
+    // the confined (mxc) branch we are already in, `[shell, -c, payload]`
+    // shape (this is exactly the argv built above), and a `bash.exe` on
+    // Windows. Everything else — bare, WSL, PowerShell, non-Windows hosts,
+    // any other shell — keeps the plain payload and a single attempt.
     if flavor == Flavor::Bash && startup_probe_eligible(&spec.argv[0]) {
         let token = startup_token(job_id);
         // The request must be built from the INSTRUMENTED argv, so the
@@ -543,7 +543,7 @@ fn build_spec(
     Ok(spec)
 }
 
-/// The bash spawn: the resolved shell (Git Bash on Windows) with its
+/// The bash spawn: the resolved shell (a `bash.exe` on Windows) with its
 /// `-c` payload.
 fn bash_spec(mode: &Mode, cwd: &str, command: &str, log_path: &str) -> Result<Spec, String> {
     let shell = match shell::resolve() {
@@ -605,16 +605,15 @@ fn credential_env(mode: Mode) -> Vec<(String, String)> {
     }
 }
 
-/// Is this the shell the MSYS `0xC0000142` startup retry exists for? A
-/// Windows host AND a real Git for Windows `bash.exe` — the same structural
-/// test [`crate::runner::gitbash`] uses to make Git Bash the required
-/// Windows shell. The retry is instrumented only where the observed failure
-/// (and the builtins it needs) actually apply.
+/// Is this the shell the MSYS `0xC0000142` startup retry exists for? Just
+/// "a `bash.exe`, on Windows" — the call site is already the confined (mxc)
+/// branch, so those two are the whole condition
+/// ([`shell::is_bash_exe`](crate::runner::shell::is_bash_exe)). Nothing
+/// about which bash it is or how old: a shell that cannot start is caught
+/// by the retry itself, and exhausting it reports the minimum Git Bash
+/// ([`shell::MIN_GIT_BASH_VERSION`](crate::runner::shell::MIN_GIT_BASH_VERSION)).
 fn startup_probe_eligible(shell_path: &str) -> bool {
-    if !cfg!(windows) {
-        return false; // the failure and this whole retry are Windows-only
-    }
-    crate::runner::gitbash::is_git_bash(shell_path)
+    shell::is_bash_exe(shell_path)
 }
 
 /// The payload prefix: a bash-builtin-only handshake on stderr, then the
@@ -1103,7 +1102,10 @@ mod tests {
         let log = std::env::temp_dir().join("pi-powershell-e2e.log");
         let spec = bare_spec(Flavor::PowerShell, "Write-Output PS_E2E_OK", &log, "ps-e2e")
             .expect("spec builds");
-        assert!(spec.startup.is_none(), "only a Git Bash job probes startup");
+        assert!(
+            spec.startup.is_none(),
+            "only a Windows bash job probes startup"
+        );
         assert_eq!(
             spec.argv[5], "-Command",
             "flags first, then -Command: {:?}",
@@ -1202,7 +1204,7 @@ mod tests {
 
     /// End to end, CONFINED: a PowerShell job takes the same request path
     /// as bash. Skipped — not failed — when this host cannot build or
-    /// start one (no Git Bash, no working mxc backend): the machine-class
+    /// start one (no `bash.exe`, no working mxc backend): the machine-class
     /// style of the smoke matrix.
     #[cfg(windows)]
     #[test]
@@ -1288,7 +1290,7 @@ mod tests {
     #[test]
     fn gh_token_injection_is_workspace_write_only() {
         // Machine-class claim: building a spec needs a shell this host's
-        // extension accepts (on Windows: Git Bash at or above the minimum).
+        // extension accepts (on Windows: a resolvable `bash.exe`).
         if let Err(e) = shell::resolve() {
             eprintln!("SKIP: no shell/runner on this host: {e}");
             return;
@@ -1342,53 +1344,35 @@ mod tests {
 
     // ---- MSYS startup handshake (docs/MSYS_DLL_INIT_RETRY.md) ----------
 
-    /// Only Git for Windows' `bash.exe` is eligible: the handshake is
-    /// instrumented for the shell whose `0xC0000142` startup failure this
-    /// retries, and for no other host/shell combination. Detection is
-    /// structural (the install root above `bash.exe` ships `cmd\git.exe`),
-    /// so the layouts are built on disk here instead of asserted as strings.
+    /// Eligibility is exactly "a `bash.exe` on Windows": the handshake is
+    /// instrumented for any Windows bash spawn, and NOTHING about which
+    /// bash it is or how old decides it — a shell that cannot start is what
+    /// the retry reports (naming the minimum Git Bash). The WSL launcher
+    /// never reaches here: shell resolution refuses it with its own error
+    /// (see `runner::shell`).
     #[cfg(windows)]
     #[test]
-    fn only_windows_git_bash_is_handshake_eligible() {
-        let base = std::env::temp_dir().join(format!("pi-probe-elig-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let mk = |rel: &str| {
-            let p = base.join(rel);
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(&p, b"MZ").unwrap();
-            p.to_string_lossy().into_owned()
-        };
-        let in_git = |rel: &str| mk(&format!("Git/{rel}"));
-        // a Git for Windows install: cmd\git.exe lives in the root above
-        // every one of its bash.exe layouts
-        mk("Git/cmd/git.exe");
-        assert!(startup_probe_eligible(&in_git("bin/bash.exe")));
-        assert!(startup_probe_eligible(&in_git("usr/bin/bash.exe")));
-        assert!(startup_probe_eligible(&in_git("mingw64/bin/bash.exe")));
-        // other Windows shells: their own roots, no cmd\git.exe above them
-        assert!(
-            !startup_probe_eligible(&mk("msys64/usr/bin/bash.exe")),
-            "MSYS2 ≠ Git Bash"
-        );
-        assert!(
-            !startup_probe_eligible(&mk("cygwin64/bin/bash.exe")),
-            "Cygwin ≠ Git Bash"
-        );
-        assert!(
-            !startup_probe_eligible(r"C:\Windows\System32\bash.exe"),
-            "WSL alias"
-        );
-        // not bash at all
-        assert!(!startup_probe_eligible(&mk("Git/cmd/git.exe")));
-        assert!(
-            !startup_probe_eligible(&mk("Git/bin/brush.exe")),
-            "not bash"
-        );
+    fn only_a_windows_bash_exe_is_handshake_eligible() {
+        // Git for Windows, in any of its layouts
+        assert!(startup_probe_eligible(r"C:\Program Files\Git\bin\bash.exe"));
+        assert!(startup_probe_eligible(
+            r"C:\Program Files\Git\usr\bin\bash.exe"
+        ));
+        assert!(startup_probe_eligible(
+            r"C:\Program Files\Git\mingw64\bin\bash.exe"
+        ));
+        // other MSYS-family shells are equally eligible — there is no
+        // structural gate anymore
+        assert!(startup_probe_eligible(r"C:\msys64\usr\bin\bash.exe"));
+        assert!(startup_probe_eligible(r"C:\cygwin64\bin\bash.exe"));
+        // not bash, or not a Windows executable
+        assert!(!startup_probe_eligible(r"C:\Program Files\Git\cmd\git.exe"));
+        assert!(!startup_probe_eligible(r"C:\tools\brush.exe"));
+        assert!(!startup_probe_eligible(r"C:\tools\zsh.exe"));
         assert!(
             !startup_probe_eligible("/usr/bin/bash"),
             "a Unix path is never eligible"
         );
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[cfg(not(windows))]
@@ -1442,18 +1426,18 @@ mod tests {
     /// The full wiring for the eligible case: instrumented payload carried by
     /// the REQUEST (not just the spec), a matching probe, and the pre-marker
     /// startup hooks suppressed. Skipped — not failed — when this machine
-    /// has no Git Bash or no resolvable shell.
+    /// has no `bash.exe` or no resolvable shell.
     #[test]
-    fn confined_git_bash_job_gets_the_probe_and_the_instrumented_request() {
+    fn confined_bash_job_gets_the_probe_and_the_instrumented_request() {
         if !cfg!(windows) {
-            return; // the handshake exists for Windows Git Bash only
+            return; // the handshake exists for Windows bash spawns only
         }
         let Ok(shell) = shell::resolve() else {
             eprintln!("SKIP: no shell resolved");
             return;
         };
         if !startup_probe_eligible(&shell) {
-            eprintln!("SKIP: Git Bash not installed ({shell})");
+            eprintln!("SKIP: no bash.exe on this host ({shell})");
             return;
         }
         let state = ConvergeState {
@@ -1476,7 +1460,7 @@ mod tests {
         let probe = spec
             .startup
             .as_ref()
-            .expect("Git Bash job must carry the probe");
+            .expect("a Windows bash job must carry the probe");
         assert_eq!(
             probe.max_attempts, STARTUP_MAX_ATTEMPTS,
             "initial attempt + two retries"
