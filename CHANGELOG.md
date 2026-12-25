@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.5.1] - 2026-12-25
 
 - **`run_in_wsl` is offered only where WSL is detected** (`core/src/wsl.rs`, `src/ext/bash.rs`).
   1. **A fast, spawn-free probe.** Both halves must hold: a `wsl.exe` on this host
