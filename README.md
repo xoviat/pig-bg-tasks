@@ -7,8 +7,9 @@ denial-first escalation, WSL execution, and event-driven process supervision add
 
 ## Highlights
 
-- **One composed `bash` tool** for foreground and background execution, sandbox permissions, and
-  Windows→WSL jobs.
+- **Two composed shell tools** — `bash` everywhere (with `run_in_wsl` only where WSL is detected)
+  and `powershell` on Windows — sharing one foreground/background execution path, sandbox
+  permissions, and Windows→WSL jobs.
 - **Three permission modes:** `read-only`, `workspace-write`, and an explicit
   `danger-full-access` escape hatch.
 - **Background-job lifecycle:** timeout or manual backgrounding, completion notifications,
@@ -19,15 +20,15 @@ denial-first escalation, WSL execution, and event-driven process supervision add
   failing at Windows or Linux argument limits.
 - **Extension status API:** other extensions can observe busy state through `pi.events`.
 
-**Scope:** bash execution only. File write/edit tools belong to a separate permission-system
-extension. There is **no outbound network isolation**. The threat model is protection against
-accidental writes by a non-malicious model, not adversarial sandbox escape.
+**Scope:** bash and PowerShell execution only. File write/edit tools belong to a separate
+permission-system extension. There is **no outbound network isolation**. The threat model is
+protection against accidental writes by a non-malicious model, not adversarial sandbox escape.
 
 ### Platform support
 
 | Platform | Execution and confinement | Validation |
 |---|---|---|
-| Windows | ProcessContainer; Git Bash ≥ v2.98.0-rc0.windows.1; job-object tree kill | Smoke matrix and WSL integration |
+| Windows | ProcessContainer; Git Bash ≥ v2.98.0-rc0.windows.1; PowerShell 5.1 (`pwsh` fallback); job-object tree kill | Smoke matrix and WSL integration |
 | Linux | Bubblewrap; native bash; process-group tree kill | Native Linux suites and real WSL integration tests |
 | macOS | Seatbelt; native bash; process-group tree kill | Verified by inspection |
 
@@ -59,7 +60,8 @@ see [Windows Git Bash](#windows-git-bash).
 
 | Tool | Behavior |
 |---|---|
-| `bash` | Runs a command with background, timeout, sandbox, and Windows WSL parameters. |
+| `bash` | Runs a command with background, timeout, and sandbox parameters, plus `run_in_wsl` where WSL is detected (Windows only). |
+| `powershell` | Windows only. The same options and behavior as `bash`, for PowerShell, without `run_in_wsl`. |
 | `bg_list` | Lists running jobs first, followed by recent terminal jobs. |
 | `bg_output` | Returns job metadata, the last 32 KiB of output, and the log path. |
 | `bg_stop` | Terminates the whole process tree and waits for the real exit, with a bounded grace period. |
@@ -67,6 +69,28 @@ see [Windows Git Bash](#windows-git-bash).
 Commands: `/sandbox [mode]`, `/bg`, and `/bg-tasks`.
 Shortcut: `Ctrl+Shift+B` backgrounds a running foreground command. Steering a message while a
 command runs also backgrounds it.
+
+### The `powershell` tool (Windows)
+
+`powershell` is registered on Windows only and shares `bash`'s options, guidelines and execute
+path — background, timeout, quick window, auto-background, steering, notifications, sandbox modes,
+denial-first escalation and classification — except that it has no `run_in_wsl` (a stray one is
+refused fail-closed, never silently ignored).
+
+- **Shell:** Windows PowerShell 5.1 first — `powershell.exe` on `PATH`, then
+  `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` — with `pwsh.exe` on `PATH` as the
+  fallback when 5.1 is absent. Resolution is a stat per candidate (no process spawn) and the
+  resolved path is shown by `/sandbox`. The system PowerShell is preferred so the tool behaves
+  identically on every Windows host.
+- **Invocation:** `-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command <payload>` — a
+  profile cannot print or prompt (a prompt would block the turn), and the process-scoped execution
+  policy lets the oversized-payload `.ps1` run unsigned without touching the machine or user
+  policy. The flags always precede `-Command`, which must be the last parameter.
+- **Exit codes:** the payload ends with a shim on its own line, so a failing native command
+  reports its real code (what `bash` reports) instead of collapsing to `1`, a failed cmdlet or
+  unknown command reports `1`, and an explicit `exit N` in the command is untouched.
+- **Fail-closed:** a host with no PowerShell refuses the call before anything runs —
+  `SANDBOX_UNAVAILABLE` for a confined job, exactly like a missing Git Bash.
 
 ### Foreground and concurrency rules
 
@@ -109,8 +133,10 @@ shutdown kills tracked process trees, and stale logs/scripts are swept after 24 
 
 ### Oversized commands
 
-A command that approaches a platform argument ceiling is written to a temporary `.sh` file and run
-as `bash <file>` instead of `bash -c <payload>`:
+A command that approaches a platform argument ceiling is written to a temporary script file and run
+from it instead of inline: `bash <file>` instead of `bash -c <payload>` (a `.sh` file), and
+`powershell … -File <file>` instead of `-Command <payload>` (a `.ps1` file, written with a UTF-8
+BOM so Windows PowerShell reads a non-ASCII payload correctly):
 
 - **Windows:** the joined, quoted `CreateProcessW` command line is measured in UTF-16 units against
   the 32,767-unit platform limit.
@@ -118,8 +144,8 @@ as `bash <file>` instead of `bash -c <payload>`:
   per-argument `MAX_ARG_STRLEN`. This covers native Linux and the WSL guest.
 
 Scripts are created exclusively, use owner-only permissions on Unix, and are removed after spawn
-failure or job exit. Confined read-only jobs receive an explicit grant to read the script. `$0`
-is the script path rather than `bash`, matching normal script-file semantics.
+failure or job exit. Confined read-only jobs receive an explicit grant to read the script. For the
+bash shape, `$0` is the script path rather than `bash`, matching normal script-file semantics.
 
 ## Sandbox
 
@@ -132,7 +158,7 @@ is the script path rather than `bash`, matching normal script-file semantics.
 | `danger-full-access` | No mxc confinement. The command runs bare with normal OS permissions. |
 
 Use `/sandbox` to inspect the current mode and `/sandbox <mode>` to change it. Mode changes take
-effect on the next bash call.
+effect on the next command call (`bash` or `powershell`).
 
 Each confined spawn builds a fresh `ContainerRequest`; there is no persistent container or standing
 grant. Policy is rebound synchronously to the newest mode epoch and cleared on exit. Construction
@@ -145,8 +171,8 @@ Linux.
 
 ### Escalation
 
-The `bash` tool accepts `sandbox_permissions` (`workspace-write` or `danger-full-access`) and
-`justification`:
+The `bash` and `powershell` tools accept `sandbox_permissions` (`workspace-write` or
+`danger-full-access`) and `justification`:
 
 - A wider mode is considered only after a real, unconsumed denial of the same subject in this
   session. Otherwise the fields are ignored and the result explains why.
@@ -172,7 +198,9 @@ Supported fields:
 
 Configuration is read once per process. Corrupt or missing files fall back to defaults. The shell
 is selected by pig's `settings.json` `shellPath`, not by `sandbox.json` — and on Windows that
-`shellPath` must be a Git for Windows `bash.exe` (see [Windows Git Bash](#windows-git-bash)).
+`shellPath` must be a Git for Windows `bash.exe` (see [Windows Git Bash](#windows-git-bash)). The
+`powershell` tool does not read `shellPath`; it resolves PowerShell in its own fixed order (see
+[The `powershell` tool](#the-powershell-tool-windows)).
 
 In `workspace-write`, default writable development directories include `~/go`, `~/.cargo`, and
 `~/.rustup`; Windows also considers `~/AppData/Local/Packages`. Missing candidates are skipped,
@@ -183,6 +211,15 @@ and `extraWritableDirs` adds to the defaults.
 On Windows, `run_in_wsl=true` executes the command in the default WSL distro, or the distro named
 by `PIG_WSL_DISTRO`. Unmappable paths, paths belonging to another distro, and a missing `wsl.exe`
 fail closed.
+
+The parameter is **offered only where WSL is detected**, and detection is deliberately cheap: a
+couple of path checks (`%SystemRoot%\System32\wsl.exe`, else a real `wsl.exe` on `PATH` — a
+dangling WindowsApps execution alias does not count) **and** a registry check for a registered
+distro (a `DistributionName` subkey under the per-user or machine `Lxss` keys). No process is ever
+spawned — no `wsl.exe -l` — so the probe at extension startup costs milliseconds and cannot stall
+it. When detection fails, `run_in_wsl` is absent from the `bash` schema (and from its
+description), and a stray `run_in_wsl=true` is refused fail-closed with a message naming the
+missing half: no `wsl.exe`, or no registered distro.
 
 There is exactly one confinement layer. The host starts `wsl.exe` bare for setup; the guest runner
 then applies the requested mode through the same core request and process code used by native jobs.
@@ -337,10 +374,10 @@ machine-local path patch for plain Cargo commands only.
 From the repository root:
 
 ```bash
-# Core: 181 unit tests plus the WSL-runner unit test.
+# Core: 188 unit tests plus the WSL-runner unit test.
 cargo test --manifest-path extensions/pig-bg-tasks/core/Cargo.toml --all-targets
 
-# Extension: 18 units, 14 smoke tests, and 1 Go-client test.
+# Extension: 25 units and 14 smoke tests.
 cargo test --manifest-path extensions/pig-bg-tasks/Cargo.toml --all-targets
 
 # Real WSL integration (four tests; first build may take several minutes).

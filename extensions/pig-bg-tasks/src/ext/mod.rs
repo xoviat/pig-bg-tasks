@@ -1,8 +1,8 @@
-//! The ext layer: registers everything the combined extension serves — ONE
-//! composed `bash` tool, the three task tools, the
-//! `/sandbox`-family commands (with completions), Ctrl+Shift+B, the
-//! `<task-notification>` renderer, steering auto-background, and session
-//! lifecycle (port of `extension.go`).
+//! The ext layer: registers everything the combined extension serves — the
+//! composed `bash` tool (plus `powershell` on Windows), the three task
+//! tools, the `/sandbox`-family commands (with completions), Ctrl+Shift+B,
+//! the `<task-notification>` renderer, steering auto-background, and
+//! session lifecycle (port of `extension.go`).
 
 pub mod bash;
 pub mod commands;
@@ -57,6 +57,10 @@ pub fn build() -> Extension {
     // Map.set semantics) — `bash` is occupied by this composed definition,
     // so no unconfined built-in bash can be reached.
     ext.register_tool(bash::bash_definition());
+    // Windows only: the `powershell` tool shares bash's options, guidelines
+    // and execute path, minus `run_in_wsl` (see `bash::Flavor`).
+    #[cfg(windows)]
+    ext.register_tool(bash::powershell_definition());
     ext.register_tool(tasks::bg_list_definition());
     ext.register_tool(tasks::bg_output_definition());
     ext.register_tool(tasks::bg_stop_definition());

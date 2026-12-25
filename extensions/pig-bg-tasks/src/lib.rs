@@ -1,9 +1,10 @@
 //! pig-bg-tasks Rust extension — single extension crate (RUST-PLAN §5);
 //! the engine lives in `pig-bg-tasks-core` (see [`pig_bg_tasks_core`]).
 //!
-//! The pig factory: [`new_extension`] builds the combined extension (ONE
-//! composed `bash` tool = bg layer × sandbox layer, plus task tools,
-//! `/sandbox`-family commands, notifications and session wiring). Pig owns
+//! The pig factory: [`new_extension`] builds the combined extension (the
+//! composed shell tools — `bash` everywhere, `powershell` on Windows —
+//! each = bg layer × sandbox layer, plus task tools, `/sandbox`-family
+//! commands, notifications and session wiring). Pig owns
 //! the entry point (`Extension::run` is called by the host loader — the E7
 //! scaffold pattern: factory only, no `main`).
 

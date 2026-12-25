@@ -1,8 +1,12 @@
-//! Port of `internal/tools/bash.go` — the composed bash tool: bg semantics
-//! (run_in_background, quick window, auto-background, steering,
+//! Port of `internal/tools/bash.go` — the composed shell tools: bg
+//! semantics (run_in_background, quick window, auto-background, steering,
 //! notifications) × sandbox semantics (modes, escalation, confinement,
-//! denial classification). One definition, one execute path — every spawn
-//! is confined exactly like every other.
+//! denial classification). One definition and one execute path PER TOOL —
+//! every spawn is confined exactly like every other.
+//!
+//! Two tools share that path and differ only in [`Flavor`]: `bash`
+//! (every platform, with the `run_in_wsl` parameter only where WSL is
+//! detected) and `powershell` (Windows only, no `run_in_wsl`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -13,7 +17,7 @@ use crate::bg::{lifecycle, output, ui, BackgroundReason, Handle as _};
 use crate::policy::{config::Config, Mode};
 use crate::runner::converge::{Engine, State as ConvergeState};
 use crate::runner::proc::{self, Spec};
-use crate::runner::{payload, request, select, shell, ErrUnavailable};
+use crate::runner::{payload, powershell, request, select, shell, ErrUnavailable};
 use pig_sdk::{Context, ToolDefinition, ToolResult};
 use serde_json::{json, Value};
 
@@ -30,10 +34,11 @@ const ENV_REDIRECT_GUIDELINE: &str = "Never work around the sandbox by relocatin
 
 const ESCALATION_GUIDELINE: &str = "When a sandbox denial marker appears, you may retry the exact same call once with sandbox_permissions (the narrowest wider mode that suffices) plus justification; the user is asked to approve and may attach a reason when denying. Never send escalation fields before a denial — such requests are ignored and the call runs confined. If denied or unavailable, stop and explain instead of working around it.";
 
-const BG_GUIDELINE1: &str =
-    "Use bash with run_in_background=true when a command is expected to run for a long time (dev servers, watchers, long builds). Foreground timeouts above 5 minutes (300 s) are refused — a long-running command must start in the background.";
+const BG_GUIDELINE1_TAIL: &str =
+    " with run_in_background=true when a command is expected to run for a long time (dev servers, watchers, long builds). Foreground timeouts above 5 minutes (300 s) are refused — a long-running command must start in the background.";
 const BG_GUIDELINE2: &str = "After starting a background command, do NOT wait on it or poll its output — you will be automatically notified when it completes; continue with other work or return control to the user.";
-const BG_GUIDELINE3: &str = "Never block the turn with a bare `sleep N` or a long foreground polling loop. If a readiness gate is truly unavoidable (e.g. wait for a server to print READY before running tests), use a bounded foreground poll with a short timeout (e.g. `timeout 30 bash -c 'until grep -q READY log; do sleep 0.5; done'`) — it auto-backgrounds at the timeout and you will be notified.";
+const BG_GUIDELINE3_BASH: &str = "Never block the turn with a bare `sleep N` or a long foreground polling loop. If a readiness gate is truly unavoidable (e.g. wait for a server to print READY before running tests), use a bounded foreground poll with a short timeout (e.g. `timeout 30 bash -c 'until grep -q READY log; do sleep 0.5; done'`) — it auto-backgrounds at the timeout and you will be notified.";
+const BG_GUIDELINE3_PS: &str = "Never block the turn with a bare `Start-Sleep -Seconds N` or a long foreground polling loop. If a readiness gate is truly unavoidable (e.g. wait for a server to print READY before running tests), use a bounded foreground poll with a short timeout — it auto-backgrounds at the timeout and you will be notified.";
 const BG_GUIDELINE4: &str = "Check background task status with bg_list; read a task's output with bg_output (a non-blocking snapshot); stop one with bg_stop.";
 
 /// The foreground timeout cap: a call WITHOUT `run_in_background` may not
@@ -42,48 +47,94 @@ const BG_GUIDELINE4: &str = "Check background task status with bg_list; read a t
 /// `run_in_background=true` — a foreground block this long stalls the turn.
 pub const MAX_FOREGROUND_TIMEOUT_SECS: u64 = 5 * 60;
 
-/// The single composed bash tool.
+/// Which shell a composed shell-tool call runs under. There is ONE
+/// definition builder and ONE execute path for both tools — everything
+/// else (bg semantics × sandbox semantics) is shared — and the flavor
+/// decides the shell resolution, the spawn argv, and which parameters
+/// exist at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flavor {
+    /// The `bash` tool: every platform (Git Bash on Windows).
+    Bash,
+    /// The `powershell` tool: Windows only — registered under `cfg(windows)`
+    /// in `src/ext/mod.rs`.
+    PowerShell,
+}
+
+impl Flavor {
+    /// The registered tool name (also what the prompt calls it).
+    fn tool_name(self) -> &'static str {
+        match self {
+            Flavor::Bash => "bash",
+            Flavor::PowerShell => "powershell",
+        }
+    }
+
+    /// The model-facing label.
+    fn label(self) -> &'static str {
+        match self {
+            Flavor::Bash => "Bash (sandboxed)",
+            Flavor::PowerShell => "PowerShell (sandboxed)",
+        }
+    }
+
+    /// `run_in_wsl` is a bash option; the PowerShell tool has none.
+    fn allows_wsl(self) -> bool {
+        matches!(self, Flavor::Bash)
+    }
+
+    /// Whether the `run_in_wsl` parameter is OFFERED in the schema: bash
+    /// only, and only on a host where WSL is detected — the fast
+    /// path + registry probe of [`crate::wsl::detected`]. A parameter that
+    /// arrives anyway still refuses fail-closed (see [`wsl_requested`]).
+    fn has_wsl(self) -> bool {
+        self.allows_wsl() && crate::wsl::detected()
+    }
+
+    /// The payload shape this tool's oversized commands take.
+    fn payload_shape(self) -> payload::PayloadShape {
+        match self {
+            Flavor::Bash => payload::PayloadShape::Bash,
+            Flavor::PowerShell => payload::PayloadShape::PowerShell,
+        }
+    }
+}
+
+/// The composed bash tool (every platform).
 pub fn bash_definition() -> ToolDefinition {
+    definition(Flavor::Bash)
+}
+
+/// The composed PowerShell tool — same options and behavior as `bash`,
+/// except it has no `run_in_wsl`. Registered on Windows only.
+pub fn powershell_definition() -> ToolDefinition {
+    definition(Flavor::PowerShell)
+}
+
+/// ONE builder for both tools: identical options, guidelines and execute
+/// path, with the flavor's shell, description, and (bash only, and only
+/// where WSL is detected) `run_in_wsl` parameter.
+fn definition(flavor: Flavor) -> ToolDefinition {
     let log_dir = std::env::temp_dir().join("pi-bg-tasks");
     let mut def = ToolDefinition::new(
-        "bash",
-        "Bash (sandboxed)",
-        format!(
-            "Run a bash command. Long-running commands auto-background after the timeout. \
-             Set run_in_background=true to start in the background immediately (foreground timeouts \
-             above 5 minutes are refused). \
-             Set run_in_wsl=true to run the command inside Windows Subsystem for Linux under the same \
-             sandbox policy (Windows hosts only). \
-             Use Ctrl+Shift+B or /bg to manually background a running command.\n\n{SANDBOX_NOTE}"
-        ),
-        json!({
-            "type": "object",
-            "properties": {
-                "command": {"type": "string", "description": "Shell command to run"},
-                "timeout": {"type": "number", "description": format!("Timeout in seconds (default: 45). Foreground calls (no run_in_background) are refused above {MAX_FOREGROUND_TIMEOUT_SECS} s (5 minutes) — use run_in_background=true for longer runs. A foreground command past the timeout auto-backgrounds instead of dying.")},
-                "run_in_background": {"type": "boolean", "description": format!("Set to true to run this command in the background immediately. Output is saved to {}/<taskId>.log.", log_dir.display())},
-                "run_in_wsl": {"type": "boolean", "description": "Windows only: run this command inside WSL (Windows Subsystem for Linux) under the SAME sandbox policy — mxc applies it inside the distro, so there is still exactly one confinement. First use installs the toolchain (and, for danger-full-access, a passwordless sudo so `sudo apt-get install` works in the job) and compiles the plugin's WSL runner from source INSIDE the job (that setup counts as part of the job time and dies with the job). Refused on non-Windows hosts."},
-                "description": {"type": "string", "description": "Short description of what this command does"},
-                "sandbox_permissions": {
-                    "anyOf": [{"const": "workspace-write"}, {"const": "danger-full-access"}, {"type": "null"}],
-                    "description": "Escalation: ONLY valid when retrying a command that just returned a sandbox denial. Narrowest wider mode that suffices; requires justification."
-                },
-                "justification": {
-                    "anyOf": [{"type": "string"}, {"type": "null"}],
-                    "description": "One-sentence reason for the escalation; shown to the user in the approval prompt."
-                }
-            }
-        }),
-        bash_execute,
+        flavor.tool_name(),
+        flavor.label(),
+        description(flavor),
+        parameters(flavor, &log_dir),
+        move |ctx: &Context, params: Value| execute(ctx, params, flavor),
     );
     def.prompt_snippet = Some(
         "Run shell commands; long-running commands auto-background, or use run_in_background=true"
             .into(),
     );
     def.prompt_guidelines = vec![
-        BG_GUIDELINE1.into(),
+        format!("Use {}{BG_GUIDELINE1_TAIL}", flavor.tool_name()),
         BG_GUIDELINE2.into(),
-        BG_GUIDELINE3.into(),
+        match flavor {
+            Flavor::Bash => BG_GUIDELINE3_BASH,
+            Flavor::PowerShell => BG_GUIDELINE3_PS,
+        }
+        .into(),
         BG_GUIDELINE4.into(),
         ENV_REDIRECT_GUIDELINE.into(),
         ESCALATION_GUIDELINE.into(),
@@ -92,8 +143,96 @@ pub fn bash_definition() -> ToolDefinition {
     def
 }
 
-/// The composed execute path.
-fn bash_execute(ctx: &Context, params: Value) -> ToolResult {
+/// The tool description — the same shape for both, with the WSL sentence
+/// present only where the parameter is (see [`Flavor::has_wsl`]).
+fn description(flavor: Flavor) -> String {
+    let what = match flavor {
+        Flavor::Bash => "Run a bash command.",
+        Flavor::PowerShell => "Run a PowerShell command (Windows only).",
+    };
+    let wsl = if flavor.has_wsl() {
+        " Set run_in_wsl=true to run the command inside Windows Subsystem for Linux under the same \
+         sandbox policy (Windows hosts only)."
+    } else {
+        ""
+    };
+    format!(
+        "{what} Long-running commands auto-background after the timeout. \
+         Set run_in_background=true to start in the background immediately (foreground timeouts \
+         above 5 minutes are refused).{wsl} \
+         Use Ctrl+Shift+B or /bg to manually background a running command.\n\n{SANDBOX_NOTE}"
+    )
+}
+
+/// The parameters: identical for both tools except `run_in_wsl`, which is
+/// bash-only and only offered where WSL is detected.
+fn parameters(flavor: Flavor, log_dir: &std::path::Path) -> Value {
+    let mut properties = serde_json::Map::new();
+    properties.insert(
+        "command".into(),
+        json!({"type": "string", "description": "Shell command to run"}),
+    );
+    properties.insert(
+        "timeout".into(),
+        json!({"type": "number", "description": format!("Timeout in seconds (default: 45). Foreground calls (no run_in_background) are refused above {MAX_FOREGROUND_TIMEOUT_SECS} s (5 minutes) — use run_in_background=true for longer runs. A foreground command past the timeout auto-backgrounds instead of dying.")}),
+    );
+    properties.insert(
+        "run_in_background".into(),
+        json!({"type": "boolean", "description": format!("Set to true to run this command in the background immediately. Output is saved to {}/<taskId>.log.", log_dir.display())}),
+    );
+    if flavor.has_wsl() {
+        properties.insert(
+            "run_in_wsl".into(),
+            json!({"type": "boolean", "description": "Windows only: run this command inside WSL (Windows Subsystem for Linux) under the SAME sandbox policy — mxc applies it inside the distro, so there is still exactly one confinement. First use installs the toolchain (and, for danger-full-access, a passwordless sudo so `sudo apt-get install` works in the job) and compiles the plugin's WSL runner from source INSIDE the job (that setup counts as part of the job time and dies with the job). Refused when WSL is not detected on this host."}),
+        );
+    }
+    properties.insert(
+        "description".into(),
+        json!({"type": "string", "description": "Short description of what this command does"}),
+    );
+    properties.insert(
+        "sandbox_permissions".into(),
+        json!({
+            "anyOf": [{"const": "workspace-write"}, {"const": "danger-full-access"}, {"type": "null"}],
+            "description": "Escalation: ONLY valid when retrying a command that just returned a sandbox denial. Narrowest wider mode that suffices; requires justification."
+        }),
+    );
+    properties.insert(
+        "justification".into(),
+        json!({
+            "anyOf": [{"type": "string"}, {"type": "null"}],
+            "description": "One-sentence reason for the escalation; shown to the user in the approval prompt."
+        }),
+    );
+    json!({"type": "object", "properties": properties})
+}
+
+/// The `run_in_wsl` parameter, per flavor. It is a bash option that the
+/// schema offers only where WSL is detected; the PowerShell tool has no
+/// such option, so one that arrives is REFUSED rather than silently
+/// ignored — a stale or foreign parameter must never change (or appear to
+/// change) what runs.
+fn wsl_requested(flavor: Flavor, params: &Value) -> Result<bool, String> {
+    let asked = params
+        .get("run_in_wsl")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if flavor.allows_wsl() {
+        return Ok(asked);
+    }
+    if asked {
+        return Err(
+            "REFUSED: run_in_wsl is a bash option; the powershell tool runs PowerShell on this \
+             Windows host and has no WSL parameter — the command was NOT executed. Use the bash \
+             tool with run_in_wsl=true for a command inside WSL."
+                .to_string(),
+        );
+    }
+    Ok(false)
+}
+
+/// The composed execute path — one for both flavors.
+fn execute(ctx: &Context, params: Value, flavor: Flavor) -> ToolResult {
     let command = params
         .get("command")
         .and_then(Value::as_str)
@@ -128,10 +267,18 @@ fn bash_execute(ctx: &Context, params: Value) -> ToolResult {
         .get("run_in_background")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let wsl = params
-        .get("run_in_wsl")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let wsl = match wsl_requested(flavor, &params) {
+        Ok(w) => w,
+        Err(e) => {
+            // Fail-closed like every other refusal: the slot reservation
+            // above is dropped, nothing converges, nothing spawns.
+            crate::bg::dbg::trace(json!({
+                "phase": "refused", "reason": "wsl_option_not_available",
+                "tool": flavor.tool_name(), "cwd": cwd
+            }));
+            return ToolResult::Error(e);
+        }
+    };
     let desc = params
         .get("description")
         .and_then(Value::as_str)
@@ -154,10 +301,11 @@ fn bash_execute(ctx: &Context, params: Value) -> ToolResult {
         return ToolResult::Error(e);
     }
 
-    // `wsl` is a Windows-host feature — refused BEFORE resolve_call, like the
-    // timeout cap, so a refused call consumes nothing (no ledger entry, no
-    // convergence, no spawn).
-    if wsl && !crate::wsl::supported() {
+    // `wsl` is a Windows-host feature and only offered where WSL is
+    // DETECTED — refused BEFORE resolve_call, like the timeout cap, so a
+    // refused call consumes nothing (no ledger entry, no convergence, no
+    // spawn).
+    if wsl && !crate::wsl::detected() {
         crate::bg::dbg::trace(json!({
             "phase": "refused", "reason": "wsl_unsupported", "cwd": cwd
         }));
@@ -205,13 +353,13 @@ fn bash_execute(ctx: &Context, params: Value) -> ToolResult {
     let spec = match if wsl {
         crate::wsl::build_spec(&rc.mode, &cwd, &command, &log_path, &converged, &id)
     } else {
-        build_spec(&rc.mode, &cwd, &command, &log_path, &converged, &id)
+        build_spec(flavor, &rc.mode, &cwd, &command, &log_path, &converged, &id)
     } {
         Ok(s) => s,
         Err(e) => {
             crate::bg::dbg::trace(json!({
                 "phase": "refused", "id": id, "mode": rc.mode.as_str(), "cwd": cwd,
-                "wsl": wsl, "err": e
+                "tool": flavor.tool_name(), "wsl": wsl, "err": e
             }));
             return ToolResult::Error(e); // fail-closed: confined construction refuses
         }
@@ -220,6 +368,7 @@ fn bash_execute(ctx: &Context, params: Value) -> ToolResult {
         "phase": "start", "id": id, "mode": rc.mode.as_str(),
         "confined": crate::policy::is_confined(rc.mode),
         "epoch": Engine::shared().snapshot().epoch,
+        "tool": flavor.tool_name(),
         "shell": spec.argv[0], "bg": run_bg, "wsl": wsl, "cwd": cwd, "log": log_path
     }));
 
@@ -312,14 +461,16 @@ fn with_notes(text: &str, notes: &str) -> String {
 /// (docs/MSYS_DLL_INIT_RETRY.md §3).
 const STARTUP_MAX_ATTEMPTS: u32 = 3;
 
-/// Assemble the spawn: resolved shell, log path, and — for confined modes —
-/// the bound epoch's policy. No host work, never blocks (convergence already
-/// happened). Every failure REFUSES the command (fail-closed, never bare).
+/// Assemble the spawn for `flavor`: that flavor's resolved shell and
+/// argv, the log path, and — for confined modes — the bound epoch's
+/// policy. No host work, never blocks (convergence already happened).
+/// Every failure REFUSES the command (fail-closed, never bare).
 ///
 /// `job_id` seeds the startup handshake token for the eligible (Windows Git
 /// Bash, confined) case and names the payload script when an over-long
 /// command moves into a file; it is unused otherwise.
 fn build_spec(
+    flavor: Flavor,
     mode: &Mode,
     cwd: &str,
     command: &str,
@@ -327,32 +478,9 @@ fn build_spec(
     converged: &ConvergeState,
     job_id: &str,
 ) -> Result<Spec, String> {
-    let shell = match shell::resolve() {
-        Ok(s) => s,
-        Err(e) => {
-            if crate::policy::is_confined(*mode) {
-                return Err(ErrUnavailable { detail: e }.to_string());
-            }
-            return Err(e);
-        }
-    };
-    let mut spec = Spec {
-        argv: vec![shell, "-c".to_string(), command.to_string()],
-        cwd: cwd.to_string(),
-        // gh-CLI fix: MXC blocks wincred in-container (ERROR_ACCESS_DENIED on
-        // every CredRead), so gh sends no token → 401. Inject GH_TOKEN (host
-        // env, else host-side keyring read) for workspace-write ONLY —
-        // read-only stays tokenless; danger-full-access runs bare where
-        // wincred works natively (no injection needed).
-        env_extra: if *mode == Mode::WorkspaceWrite {
-            crate::runner::creds::gh_token_env()
-        } else {
-            Vec::new()
-        },
-        log_path: log_path.to_string(),
-        request: None,
-        startup: None,
-        cleanup: Vec::new(),
+    let mut spec = match flavor {
+        Flavor::Bash => bash_spec(mode, cwd, command, log_path)?,
+        Flavor::PowerShell => powershell_spec(mode, cwd, command, log_path)?,
     };
     if !crate::policy::is_confined(*mode) {
         // danger-full-access: bare (explicit escape hatch) — but a bare
@@ -360,7 +488,7 @@ fn build_spec(
         // and a bare LINUX spawn passes `bash -c <payload>` as one execve
         // argument, so both ceilings apply to it exactly as they do to a
         // confined one.
-        payload::move_payload_into_script(&mut spec, job_id)?;
+        payload::move_payload_into_script_shaped(&mut spec, job_id, flavor.payload_shape())?;
         return Ok(spec);
     }
     if select(0).kind == crate::runner::Kind::Unavailable {
@@ -374,9 +502,9 @@ fn build_spec(
     // ONLY place that decides eligibility (docs/MSYS_DLL_INIT_RETRY.md):
     // confined host spawn, `[shell, -c, payload]` shape (this is exactly the
     // argv built above), and this host's Git Bash. Everything else — bare,
-    // WSL, non-Windows hosts, any other shell — keeps the plain payload and
-    // a single attempt.
-    if startup_probe_eligible(&spec.argv[0]) {
+    // WSL, PowerShell, non-Windows hosts, any other shell — keeps the
+    // plain payload and a single attempt.
+    if flavor == Flavor::Bash && startup_probe_eligible(&spec.argv[0]) {
         let token = startup_token(job_id);
         // The request must be built from the INSTRUMENTED argv, so the
         // payload changes before `build_request` below.
@@ -398,8 +526,8 @@ fn build_spec(
     // The payload is final now (handshake prefix included): past the
     // platform's command-line/argument ceiling it moves into a script
     // file, and the request below is built from the rewritten
-    // `[shell, <file>]` argv.
-    payload::move_payload_into_script(&mut spec, job_id)?;
+    // `[shell, <file>]` / `powershell … -File <file>` argv.
+    payload::move_payload_into_script_shaped(&mut spec, job_id, flavor.payload_shape())?;
 
     let roots = crate::policy::writable_roots(*mode, &converged.workspace, &converged.extras);
     let mut req = request::build_request(&spec.argv, cwd, &spec.env_extra, &roots);
@@ -413,6 +541,68 @@ fn build_spec(
     }
     spec.request = Some(req);
     Ok(spec)
+}
+
+/// The bash spawn: the resolved shell (Git Bash on Windows) with its
+/// `-c` payload.
+fn bash_spec(mode: &Mode, cwd: &str, command: &str, log_path: &str) -> Result<Spec, String> {
+    let shell = match shell::resolve() {
+        Ok(s) => s,
+        Err(e) => {
+            if crate::policy::is_confined(*mode) {
+                return Err(ErrUnavailable { detail: e }.to_string());
+            }
+            return Err(e);
+        }
+    };
+    Ok(Spec {
+        argv: vec![shell, "-c".to_string(), command.to_string()],
+        cwd: cwd.to_string(),
+        env_extra: credential_env(*mode),
+        log_path: log_path.to_string(),
+        request: None,
+        startup: None,
+        cleanup: Vec::new(),
+    })
+}
+
+/// The PowerShell spawn: the resolved PowerShell, its flags, and the
+/// `-Command` payload with the exit-code shim already appended (see
+/// [`powershell::payload`]). Same fail-closed rule as bash: a confined
+/// job whose shell cannot resolve is `SANDBOX_UNAVAILABLE`, never bare.
+fn powershell_spec(mode: &Mode, cwd: &str, command: &str, log_path: &str) -> Result<Spec, String> {
+    let exe = match powershell::resolve() {
+        Ok(p) => p,
+        Err(e) => {
+            if crate::policy::is_confined(*mode) {
+                return Err(ErrUnavailable { detail: e }.to_string());
+            }
+            return Err(e);
+        }
+    };
+    Ok(Spec {
+        argv: powershell::argv(&exe, command),
+        cwd: cwd.to_string(),
+        env_extra: credential_env(*mode),
+        log_path: log_path.to_string(),
+        request: None,
+        startup: None,
+        cleanup: Vec::new(),
+    })
+}
+
+/// The gh-CLI fix, shared by both flavors (gh behaves the same from either
+/// shell): MXC blocks wincred in-container (ERROR_ACCESS_DENIED on every
+/// CredRead), so gh sends no token → 401. Inject GH_TOKEN (host env, else
+/// host-side keyring read) for workspace-write ONLY — read-only stays
+/// tokenless; danger-full-access runs bare where wincred works natively
+/// (no injection needed).
+fn credential_env(mode: Mode) -> Vec<(String, String)> {
+    if mode == Mode::WorkspaceWrite {
+        crate::runner::creds::gh_token_env()
+    } else {
+        Vec::new()
+    }
 }
 
 /// Is this the shell the MSYS `0xC0000142` startup retry exists for? A
@@ -765,6 +955,308 @@ fn output_or_no_output(output: &str) -> String {
 mod tests {
     use super::*;
 
+    // ---- The two definitions ----------------------------------------
+
+    /// The WSL parameter is offered only where WSL is DETECTED: the bash
+    /// schema carries `run_in_wsl` (and its description promises it) iff
+    /// the path + registry probe says this host has WSL. One signal, both
+    /// places — a schema that offered it while the execute path refused
+    /// (or hid it while the path accepted it) would be a lie to the model.
+    #[test]
+    fn bash_schema_offers_run_in_wsl_exactly_when_wsl_is_detected() {
+        let def = bash_definition();
+        let props = def
+            .parameters
+            .get("properties")
+            .and_then(Value::as_object)
+            .expect("an object schema");
+        let detected = crate::wsl::detected();
+        assert_eq!(
+            props.contains_key("run_in_wsl"),
+            detected,
+            "the parameter appears exactly where WSL is detected"
+        );
+        assert_eq!(
+            def.description.contains("run_in_wsl=true"),
+            detected,
+            "the description mentions the parameter exactly where it exists"
+        );
+        // the shared options are always there
+        for key in [
+            "command",
+            "timeout",
+            "run_in_background",
+            "description",
+            "sandbox_permissions",
+            "justification",
+        ] {
+            assert!(props.contains_key(key), "{key} is a bash option");
+        }
+    }
+
+    /// The PowerShell tool is `bash` minus `run_in_wsl`: the same options
+    /// and guidelines, a description that never promises WSL, and the same
+    /// argument preparation.
+    #[test]
+    fn powershell_definition_is_bash_minus_the_wsl_option() {
+        let bash = bash_definition();
+        let ps = powershell_definition();
+        assert_eq!(ps.name, "powershell");
+        assert_eq!(ps.label, "PowerShell (sandboxed)");
+        let keys = |def: &ToolDefinition| {
+            let mut ks: Vec<String> = def
+                .parameters
+                .get("properties")
+                .and_then(Value::as_object)
+                .expect("an object schema")
+                .keys()
+                .cloned()
+                .collect();
+            ks.sort();
+            ks
+        };
+        let mut bash_keys = keys(&bash);
+        bash_keys.retain(|k| k != "run_in_wsl");
+        assert_eq!(
+            keys(&ps),
+            bash_keys,
+            "the same options as bash, minus run_in_wsl"
+        );
+        assert!(
+            !ps.description.contains("run_in_wsl"),
+            "no WSL promise: {}",
+            ps.description
+        );
+        assert_eq!(
+            ps.prompt_guidelines.len(),
+            bash.prompt_guidelines.len(),
+            "the same guideline set"
+        );
+        assert!(ps
+            .prompt_guidelines
+            .iter()
+            .all(|g| !g.contains("run_in_wsl")));
+        assert_eq!(
+            ps.prepare_arguments.is_some(),
+            bash.prepare_arguments.is_some(),
+            "placeholder stripping applies to both"
+        );
+    }
+
+    /// `run_in_wsl` belongs to bash: the PowerShell tool REFUSES it rather
+    /// than silently ignoring it (a stale or foreign parameter must never
+    /// appear to work), and bash passes it through to the detection gate.
+    #[test]
+    fn run_in_wsl_is_a_bash_option_only() {
+        assert!(!wsl_requested(Flavor::Bash, &json!({})).unwrap());
+        assert!(wsl_requested(Flavor::Bash, &json!({"run_in_wsl": true})).unwrap());
+        assert!(!wsl_requested(Flavor::Bash, &json!({"run_in_wsl": false})).unwrap());
+        // absent (or false) is not a refusal — only an ASKED WSL run is
+        assert!(!wsl_requested(Flavor::PowerShell, &json!({})).unwrap());
+        assert!(!wsl_requested(Flavor::PowerShell, &json!({"run_in_wsl": false})).unwrap());
+        let err = wsl_requested(Flavor::PowerShell, &json!({"run_in_wsl": true})).unwrap_err();
+        assert!(err.starts_with("REFUSED"), "{err}");
+        assert!(err.contains("powershell"), "{err}");
+        assert!(err.contains("bash"), "{err}");
+        assert!(err.contains("NOT executed"), "{err}");
+    }
+
+    // ---- End to end (Windows) ---------------------------------------
+
+    /// A bare (`danger-full-access`) spec for `flavor` — machine-class
+    /// tests skip on a host that cannot build one.
+    #[cfg(windows)]
+    fn bare_spec(
+        flavor: Flavor,
+        command: &str,
+        log: &std::path::Path,
+        job: &str,
+    ) -> Result<Spec, String> {
+        let cwd = std::env::current_dir()
+            .expect("cwd")
+            .to_string_lossy()
+            .into_owned();
+        let state = ConvergeState {
+            mode: Mode::DangerFullAccess,
+            workspace: crate::policy::canonical(&cwd),
+            temp: std::env::temp_dir().to_string_lossy().into_owned(),
+            extras: vec![],
+        };
+        build_spec(
+            flavor,
+            &Mode::DangerFullAccess,
+            &cwd,
+            command,
+            &log.to_string_lossy(),
+            &state,
+            job,
+        )
+    }
+
+    /// End to end: a PowerShell command runs, its output lands in the job
+    /// log, the flags ride the argv, and the spec carries NO Git-Bash
+    /// startup probe (that retry exists for `bash.exe` only).
+    #[cfg(windows)]
+    #[test]
+    fn powershell_runs_and_streams_its_output() {
+        use crate::bg::Handle as _;
+        let log = std::env::temp_dir().join("pi-powershell-e2e.log");
+        let spec = bare_spec(Flavor::PowerShell, "Write-Output PS_E2E_OK", &log, "ps-e2e")
+            .expect("spec builds");
+        assert!(spec.startup.is_none(), "only a Git Bash job probes startup");
+        assert_eq!(
+            spec.argv[5], "-Command",
+            "flags first, then -Command: {:?}",
+            spec.argv
+        );
+        assert!(
+            spec.argv[1..5]
+                .iter()
+                .all(|f| powershell::FLAGS.contains(&f.as_str())),
+            "the documented flags: {:?}",
+            spec.argv
+        );
+        let h = proc::Handle::start(spec).expect("spawn");
+        let exit = h.wait();
+        assert_eq!(exit.code, 0, "{exit:?}");
+        let body = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(body.contains("PS_E2E_OK"), "payload output: {body:?}");
+        let _ = std::fs::remove_file(&log);
+    }
+
+    /// The exit-code shim: bash reports a failing native command's REAL
+    /// code, and PowerShell must not collapse it to 1 — `cmd /c exit 5`
+    /// reports 5, a failed cmdlet reports 1, a success reports 0.
+    #[cfg(windows)]
+    #[test]
+    fn powershell_reports_the_exit_codes_bash_would() {
+        use crate::bg::Handle as _;
+        let run = |command: &str, job: &str| -> i32 {
+            let log = std::env::temp_dir().join(format!("pi-powershell-{job}.log"));
+            let spec = bare_spec(Flavor::PowerShell, command, &log, job).expect("spec builds");
+            let h = proc::Handle::start(spec).expect("spawn");
+            let exit = h.wait();
+            let _ = std::fs::remove_file(&log);
+            exit.code
+        };
+        assert_eq!(run("Write-Output ok", "rc-ok"), 0, "a success is 0");
+        assert_eq!(
+            run("cmd /c exit 5", "rc-native"),
+            5,
+            "a native code survives the shim"
+        );
+        assert_eq!(
+            run("Get-Item C:\\no-such-pig-test-path", "rc-cmdlet"),
+            1,
+            "a failed cmdlet is 1"
+        );
+        assert_eq!(
+            run("exit 7", "rc-explicit"),
+            7,
+            "an explicit exit N is untouched by the shim"
+        );
+    }
+
+    /// Past the platform ceiling the PowerShell payload moves into a
+    /// `.ps1` and the spawn becomes `powershell … -File <file>`; the file
+    /// runs, its output lands in the log, and it dies with the job.
+    #[cfg(windows)]
+    #[test]
+    fn powershell_over_long_payload_runs_from_its_ps1_file() {
+        use crate::bg::Handle as _;
+        let command = format!("{}Write-Output 'PS_FILE_OK'", "# pad\n".repeat(20_000));
+        let log = std::env::temp_dir().join("pi-powershell-longcmd.log");
+        let spec = bare_spec(Flavor::PowerShell, &command, &log, "ps-long").expect("spec builds");
+        assert_eq!(
+            spec.argv.len(),
+            7,
+            "exe + four flags + -File + path: {:?}",
+            spec.argv
+        );
+        assert_eq!(spec.argv[5], "-File", "the script form: {:?}", spec.argv);
+        assert!(
+            spec.argv[6].ends_with(".ps1"),
+            "a PowerShell script: {}",
+            spec.argv[6]
+        );
+        let script = spec.cleanup[0].clone();
+        assert!(
+            script.is_file(),
+            "the payload script exists before the spawn"
+        );
+
+        let h = proc::Handle::start(spec).expect("spawn");
+        let exit = h.wait();
+        assert_eq!(exit.code, 0, "the script payload must run: {exit:?}");
+        let body = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(body.contains("PS_FILE_OK"), "payload output: {body:?}");
+
+        // the file dies with the job (its own exit cell, best-effort)
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while script.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!script.exists(), "the payload script is gone with the job");
+        let _ = std::fs::remove_file(&log);
+    }
+
+    /// End to end, CONFINED: a PowerShell job takes the same request path
+    /// as bash. Skipped — not failed — when this host cannot build or
+    /// start one (no Git Bash, no working mxc backend): the machine-class
+    /// style of the smoke matrix.
+    #[cfg(windows)]
+    #[test]
+    fn powershell_runs_under_the_confined_request() {
+        use crate::bg::Handle as _;
+        let cwd = std::env::current_dir()
+            .expect("cwd")
+            .to_string_lossy()
+            .into_owned();
+        let log = std::env::temp_dir().join("pi-powershell-confined.log");
+        let state = ConvergeState {
+            mode: Mode::WorkspaceWrite,
+            workspace: crate::policy::canonical(&cwd),
+            temp: std::env::temp_dir().to_string_lossy().into_owned(),
+            extras: vec![],
+        };
+        let spec = match build_spec(
+            Flavor::PowerShell,
+            &Mode::WorkspaceWrite,
+            &cwd,
+            "Write-Output PS_CONF_OK",
+            &log.to_string_lossy(),
+            &state,
+            "ps-conf",
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("SKIP: no shell/runner on this host: {e}");
+                return;
+            }
+        };
+        let req = spec.request.as_ref().expect("confined request");
+        assert!(
+            req.command.contains("-Command"),
+            "the confined line carries the command: {}",
+            req.command
+        );
+        let h = match proc::Handle::start(spec) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("SKIP: no working confined runner on this host: {e}");
+                return;
+            }
+        };
+        let exit = h.wait();
+        assert_eq!(
+            exit.code, 0,
+            "the confined PowerShell job must run: {exit:?}"
+        );
+        let body = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(body.contains("PS_CONF_OK"), "payload output: {body:?}");
+        let _ = std::fs::remove_file(&log);
+    }
+
     /// GH_TOKEN injection is scoped to workspace-write: read-only spawns
     /// stay tokenless, and danger-full-access (bare) needs no injection
     /// because wincred is readable outside the container.
@@ -813,6 +1305,7 @@ mod tests {
         };
         let build = |mode: Mode| {
             build_spec(
+                Flavor::Bash,
                 &mode,
                 r"C:\ws",
                 "echo hi",
@@ -970,6 +1463,7 @@ mod tests {
             extras: vec![],
         };
         let spec = build_spec(
+            Flavor::Bash,
             &Mode::WorkspaceWrite,
             r"C:\ws",
             "echo hi",
@@ -1046,6 +1540,7 @@ mod tests {
         };
         // danger-full-access is bare: no probe, no instrumentation
         let bare = build_spec(
+            Flavor::Bash,
             &Mode::DangerFullAccess,
             r"C:\ws",
             "echo hi",
@@ -1093,6 +1588,7 @@ mod tests {
         // bare (danger-full-access): the payload leaves the command line,
         // the shell stays, and nothing else about the spec changes
         let bare = build_spec(
+            Flavor::Bash,
             &Mode::DangerFullAccess,
             r"C:\ws",
             &huge,
@@ -1135,6 +1631,7 @@ mod tests {
         // confined: the request is rebuilt from the rewritten argv, so the
         // line that reaches CreateProcessW is short again
         let conf = build_spec(
+            Flavor::Bash,
             &Mode::WorkspaceWrite,
             r"C:\ws",
             &huge,
@@ -1208,6 +1705,7 @@ mod tests {
             extras: vec![],
         };
         let spec = build_spec(
+            Flavor::Bash,
             &Mode::DangerFullAccess,
             &cwd,
             &command,
@@ -1269,6 +1767,7 @@ mod tests {
             extras: vec![],
         };
         let spec = match build_spec(
+            Flavor::Bash,
             &Mode::Readonly,
             &cwd,
             &command,

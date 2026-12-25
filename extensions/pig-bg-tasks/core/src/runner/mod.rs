@@ -12,8 +12,12 @@
 //!   (KILL_ON_JOB_CLOSE job object on Windows, process group on Unix) —
 //!   implementing [`crate::bg::Handle`];
 //! - [`payload`]: long-command payload scripts (the shared
-//!   `bash <file>` fallback past the Windows/Linux command-line
-//!   ceilings, `Spec.cleanup` ownership, the read-only grant);
+//!   `bash <file>` / `powershell … -File <file>` fallback past the
+//!   Windows/Linux command-line ceilings, `Spec.cleanup` ownership, the
+//!   read-only grant);
+//! - [`powershell`]: PowerShell resolution for the Windows-only
+//!   `powershell` tool (candidate order, flags, exit-code shim) — the
+//!   counterpart of [`shell`] for bash;
 //! - [`creds`]: `GH_TOKEN` pass-through for workspace-write spawns (the
 //!   gh-CLI fix — wincred is blocked in-container);
 //! - [`converge`]: the epoch engine — one background
@@ -23,6 +27,7 @@ pub mod converge;
 pub mod creds;
 pub mod gitbash;
 pub mod payload;
+pub mod powershell;
 pub mod proc;
 pub mod request;
 pub mod shell;

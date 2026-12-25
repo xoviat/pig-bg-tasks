@@ -43,18 +43,226 @@ pub const PAYLOAD_VERSION: u64 = 1;
 pub const APT_PACKAGES: &str = "build-essential pkg-config libssl-dev curl ca-certificates \
                                 bubblewrap slirp4netns iptables uidmap";
 
-/// Is `wsl` available as a job target? Windows-only: the job spawns
-/// `wsl.exe` and translates paths into `/mnt/<drive>/…`.
-pub fn supported() -> bool {
-    cfg!(windows)
+/// Why `run_in_wsl` is unavailable here — the half this host is missing,
+/// named in [`unsupported_error`]'s words. The probe's `None` means WSL is
+/// available (see [`detected`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Missing {
+    NotWindows,
+    NoWslExe,
+    NoDistro,
 }
 
-/// The fail-closed refusal for a non-Windows host (consumes nothing: no
-/// resolve_call, no convergence, no spawn).
+/// Is `wsl` available as a job target? **Fast and spawn-free**: a couple of
+/// path stats and one registry read — never a `wsl.exe` spawn — so probing
+/// at extension startup costs milliseconds instead of a process start. Both
+/// halves must hold: a `wsl.exe` on this host AND at least one registered
+/// distro. Windows-only in effect: the job spawns `wsl.exe` and translates
+/// paths into `/mnt/<drive>/…`.
+///
+/// Deliberately NOT cached: the probe is cheap, and a fresh answer means a
+/// mid-session `wsl --install` is seen by the next probe (the bash tool's
+/// schema is built once at startup, so a restart still shows the parameter).
+pub fn detected() -> bool {
+    probe().is_none()
+}
+
+/// The probe behind [`detected`] and [`unsupported_error`] (`None` = WSL is
+/// available). Each arm names what is missing, never a generic failure.
+fn probe() -> Option<Missing> {
+    if !cfg!(windows) {
+        return Some(Missing::NotWindows);
+    }
+    if !wsl_exe_present() {
+        return Some(Missing::NoWslExe);
+    }
+    if !distro_registered() {
+        return Some(Missing::NoDistro);
+    }
+    None
+}
+
+/// The two halves do not exist off Windows; the stubs keep [`probe`] one
+/// straight read on every platform (they are unreachable past its
+/// `cfg!(windows)` gate).
+#[cfg(not(windows))]
+fn wsl_exe_present() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+fn distro_registered() -> bool {
+    false
+}
+
+/// The path half of the probe: `%SystemRoot%\System32\wsl.exe` (where both
+/// the optional feature and the Store app put it), else a `wsl.exe` on
+/// `PATH` that really resolves to a file. A WindowsApps execution alias is
+/// a reparse point present whether or not WSL is installed — `is_file`
+/// follows it, so a dangling alias never counts as detection.
+#[cfg(windows)]
+fn wsl_exe_present() -> bool {
+    wsl_exe_present_in(
+        std::env::var_os("SystemRoot").as_deref(),
+        std::env::var("PATH").ok().as_deref(),
+    )
+}
+
+/// [`wsl_exe_present`] against explicit inputs — so the check is testable
+/// without mutating the process environment every other test shares.
+#[cfg(windows)]
+fn wsl_exe_present_in(system_root: Option<&std::ffi::OsStr>, path: Option<&str>) -> bool {
+    if let Some(root) = system_root {
+        if Path::new(root).join("System32").join("wsl.exe").is_file() {
+            return true;
+        }
+    }
+    let Some(path) = path else {
+        return false;
+    };
+    std::env::split_paths(path).any(|dir| dir.join("wsl.exe").is_file())
+}
+
+/// The per-user and machine `Lxss` keys (see [`distro_registered`]).
+#[cfg(windows)]
+const LXSS_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Lxss";
+
+/// The registry half of the probe: a distro registration is a subkey of an
+/// `Lxss` key — `HKCU` per-user (what `wsl --install` writes) and `HKLM`
+/// for machine-wide ones. Bounded and spawn-free: this read is what keeps
+/// startup fast (`wsl.exe -l` would cost a process start per probe).
+#[cfg(windows)]
+fn distro_registered() -> bool {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    has_distro(HKEY_CURRENT_USER, LXSS_KEY) || has_distro(HKEY_LOCAL_MACHINE, LXSS_KEY)
+}
+
+/// Does `root`'s key at `path` hold a subkey with a non-empty
+/// `DistributionName` (REG_SZ)? The subkey COUNT is never enough:
+/// `HKLM\…\Lxss` also carries non-distro subkeys (`MSI`, `Plugins`,
+/// `DiskMounts`), and only the value identifies a distro. The path is a
+/// parameter so the test can point the very same code at a fabricated key.
+#[cfg(windows)]
+fn has_distro(root: windows::Win32::System::Registry::HKEY, path: &str) -> bool {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, KEY_READ, KEY_WOW64_64KEY,
+    };
+
+    /// The bound that keeps the probe a probe: a host with more distro
+    /// registrations than this still reports detected from the first ones.
+    const MAX_DISTROS: u32 = 64;
+
+    let mut key = HKEY::default();
+    let opened = unsafe {
+        RegOpenKeyExW(
+            root,
+            PCWSTR(wide(path).as_ptr()),
+            None,
+            KEY_READ | KEY_WOW64_64KEY,
+            &mut key,
+        )
+    };
+    if opened != ERROR_SUCCESS {
+        return false; // no Lxss key at all → no distro registered here
+    }
+    let mut found = false;
+    for index in 0..MAX_DISTROS {
+        let mut name = [0u16; 256];
+        // RegEnumKeyExW wants the capacity in characters and reports the
+        // length WITHOUT the terminating NUL.
+        let mut len = (name.len() - 1) as u32;
+        let status = unsafe {
+            RegEnumKeyExW(
+                key,
+                index,
+                Some(PWSTR(name.as_mut_ptr())),
+                &mut len,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            break; // ERROR_NO_MORE_ITEMS (or a read error): this root is done
+        }
+        let subkey = String::from_utf16_lossy(&name[..len as usize]);
+        if distribution_name(&key, &subkey).is_some() {
+            found = true;
+            break;
+        }
+    }
+    unsafe {
+        let _ = RegCloseKey(key);
+    }
+    found
+}
+
+/// The subkey's `DistributionName` (REG_SZ), when it has a non-empty one.
+#[cfg(windows)]
+fn distribution_name(key: &windows::Win32::System::Registry::HKEY, subkey: &str) -> Option<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_SZ};
+
+    let mut buf = [0u16; 256];
+    // RegGetValueW reports sizes in BYTES.
+    let mut size = (buf.len() * std::mem::size_of::<u16>()) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            *key,
+            PCWSTR(wide(subkey).as_ptr()),
+            PCWSTR(wide("DistributionName").as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None; // absent, another type, or too long for a distro name
+    }
+    let chars = (size as usize / std::mem::size_of::<u16>()).min(buf.len());
+    let end = buf[..chars].iter().position(|&c| c == 0).unwrap_or(chars);
+    let name = String::from_utf16_lossy(&buf[..end]);
+    (!name.is_empty()).then_some(name)
+}
+
+/// A NUL-terminated UTF-16 copy of `s` for the Win32 wide entry points.
+#[cfg(windows)]
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// The fail-closed refusal (consumes nothing: no resolve_call, no
+/// convergence, no spawn), naming the half this host is missing.
 pub fn unsupported_error() -> String {
-    "REFUSED: run_in_wsl=true runs the command inside Windows Subsystem for Linux and is only \
-     available on a Windows host; the command was NOT executed."
-        .to_string()
+    let missing = match probe() {
+        Some(missing) => missing,
+        // Callers ask only after `detected()` said no; keep a generic
+        // refusal if that contract ever slips.
+        None => {
+            return "REFUSED: run_in_wsl=true is unavailable on this host; the command was NOT \
+                    executed."
+                .to_string()
+        }
+    };
+    let what = match missing {
+        Missing::NotWindows => {
+            "runs the command inside Windows Subsystem for Linux and is only available on a \
+             Windows host"
+        }
+        Missing::NoWslExe => {
+            "needs `wsl.exe`, which this host does not have (Windows Subsystem for Linux is not \
+             installed)"
+        }
+        Missing::NoDistro => {
+            "found no registered WSL distro on this host (install one with `wsl --install`)"
+        }
+    };
+    format!("REFUSED: run_in_wsl=true {what}; the command was NOT executed.")
 }
 
 /// Translate a host path into the form the distro sees: `C:\ws\repo` →
@@ -237,7 +445,7 @@ pub fn build_spec(
     converged: &ConvergeState,
     job_id: &str,
 ) -> Result<Spec, String> {
-    if !supported() {
+    if !detected() {
         return Err(unsupported_error());
     }
     let runner_lnx = translate_path(&runner_dir()?.to_string_lossy())?;
@@ -602,6 +810,170 @@ mod tests {
         }
     }
 
+    // ---- Detection: path + registry, spawn-free ----------------------
+
+    /// The probe IS its two halves — nothing hidden, nothing spawned: on
+    /// every host `detected()` equals the path check AND the registry check
+    /// (a non-Windows host fails both stubs, behind the `cfg!(windows)`
+    /// gate). A third signal creeping in would break this assertion.
+    #[test]
+    fn detection_is_exactly_the_path_and_registry_halves() {
+        assert_eq!(
+            detected(),
+            wsl_exe_present() && distro_registered(),
+            "one probe, two halves: no third signal"
+        );
+        if !cfg!(windows) {
+            assert!(!detected(), "WSL is a Windows feature");
+        }
+    }
+
+    /// The path half counts a REAL `wsl.exe` only — exercised against
+    /// fabricated inputs, so no other test's environment is touched: a
+    /// directory named `wsl.exe` never counts (the same `is_file` test
+    /// that makes a dangling WindowsApps alias invisible), a file on PATH
+    /// does, and so does the System32 copy.
+    #[cfg(windows)]
+    #[test]
+    fn path_check_counts_only_a_real_wsl_exe() {
+        let base = std::env::temp_dir().join(format!("pi-wsl-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("windows");
+        let sys32 = root.join("System32");
+        let bin = base.join("bin");
+        std::fs::create_dir_all(&sys32).expect("System32");
+        std::fs::create_dir_all(&bin).expect("bin");
+        let root_s = root.to_string_lossy().into_owned();
+        let bin_s = bin.to_string_lossy().into_owned();
+        let check = |root: Option<&str>, path: Option<&str>| {
+            wsl_exe_present_in(root.map(std::ffi::OsStr::new), path)
+        };
+
+        assert!(!check(Some(&root_s), Some(&bin_s)), "nothing installed");
+        assert!(!check(None, None), "no SystemRoot and no PATH");
+
+        // a DIRECTORY named `wsl.exe` is not an executable — and neither
+        // is a dangling execution alias, which `is_file` follows
+        std::fs::create_dir_all(bin.join("wsl.exe")).expect("dir named wsl.exe");
+        assert!(
+            !check(Some(&root_s), Some(&bin_s)),
+            "a directory never counts"
+        );
+
+        std::fs::remove_dir(bin.join("wsl.exe")).expect("drop the directory");
+        std::fs::write(bin.join("wsl.exe"), b"MZ").expect("fake exe");
+        assert!(check(Some(&root_s), Some(&bin_s)), "a PATH hit counts");
+
+        std::fs::write(sys32.join("wsl.exe"), b"MZ").expect("fake sys32 exe");
+        std::fs::remove_file(bin.join("wsl.exe")).expect("drop PATH copy");
+        assert!(
+            check(Some(&root_s), Some(&bin_s)),
+            "the System32 copy counts"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The registry half reads REAL registry values, through the very code
+    /// the probe runs: a planted `DistributionName` is found, a subkey
+    /// without one (the `HKLM\\Lxss\\MSI` shape) is not, an empty name is
+    /// not, a key with no subkeys and a missing key are not. Planted under
+    /// `HKCU\\Software\\pig-bg-tasks-test` and removed again — the FFI
+    /// cannot be tested any other way without depending on this host
+    /// having a distro.
+    #[cfg(windows)]
+    #[test]
+    fn registry_half_reads_distribution_names() {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::ERROR_SUCCESS;
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+            KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+        };
+
+        const TEST_ROOT: &str = r"Software\pig-bg-tasks-test";
+        const EMPTY_ROOT: &str = r"Software\pig-bg-tasks-test-empty";
+
+        fn create(parent: HKEY, path: &str) -> HKEY {
+            let mut key = HKEY::default();
+            let status = unsafe {
+                RegCreateKeyExW(
+                    parent,
+                    PCWSTR(wide(path).as_ptr()),
+                    None,
+                    PCWSTR(std::ptr::null()),
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_READ | KEY_WRITE,
+                    None,
+                    &mut key,
+                    None,
+                )
+            };
+            assert_eq!(status, ERROR_SUCCESS, "create {path}");
+            key
+        }
+        fn close(key: HKEY) {
+            unsafe {
+                let _ = RegCloseKey(key);
+            }
+        }
+        fn cleanup() {
+            for path in [TEST_ROOT, EMPTY_ROOT] {
+                unsafe {
+                    let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(wide(path).as_ptr()));
+                }
+            }
+        }
+
+        // a leftover from an aborted run must not decide this test
+        cleanup();
+
+        let base = create(HKEY_CURRENT_USER, TEST_ROOT);
+        let distro = create(base, "{planted-distro}");
+        // DistributionName = REG_SZ, NUL-terminated UTF-16
+        let value: Vec<u16> = "PlantedDistro"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let bytes: Vec<u8> = value.iter().flat_map(|u| u.to_le_bytes()).collect();
+        let status = unsafe {
+            RegSetValueExW(
+                distro,
+                PCWSTR(wide("DistributionName").as_ptr()),
+                None,
+                REG_SZ,
+                Some(&bytes),
+            )
+        };
+        assert_eq!(status, ERROR_SUCCESS, "plant DistributionName");
+        close(distro);
+        // a sibling WITHOUT a DistributionName (the HKLM MSI/Plugins shape)
+        close(create(base, "{not-a-distro}"));
+        close(base);
+
+        assert!(
+            has_distro(HKEY_CURRENT_USER, TEST_ROOT),
+            "the planted distro is found by the probe's own code"
+        );
+
+        let empty = create(HKEY_CURRENT_USER, EMPTY_ROOT);
+        close(empty);
+        assert!(
+            !has_distro(HKEY_CURRENT_USER, EMPTY_ROOT),
+            "a key without distro subkeys is not a distro"
+        );
+        assert!(
+            !has_distro(HKEY_CURRENT_USER, r"Software\pig-bg-tasks-missing"),
+            "a missing key is not a distro"
+        );
+
+        cleanup();
+        assert!(
+            !has_distro(HKEY_CURRENT_USER, TEST_ROOT),
+            "the planted tree is really gone"
+        );
+    }
+
     #[test]
     fn drive_paths_map_into_mnt() {
         assert_eq!(translate_path(r"C:\ws\repo").unwrap(), "/mnt/c/ws/repo");
@@ -760,6 +1132,13 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn spec_shape_translates_the_policy_for_the_distro() {
+        // Machine-class: the builder refuses when WSL is not detected (no
+        // `wsl.exe`, or no registered distro) — that refusal IS the
+        // contract, so a host without WSL skips instead of failing.
+        if !detected() {
+            eprintln!("SKIP: WSL not detected here: {}", unsupported_error());
+            return;
+        }
         let cwd = std::env::current_dir().unwrap();
         let cwd = cwd.to_string_lossy().into_owned();
         let converged = state(Mode::WorkspaceWrite);

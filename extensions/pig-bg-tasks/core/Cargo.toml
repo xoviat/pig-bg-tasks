@@ -30,6 +30,9 @@ uds_windows = "=1.2.1"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_System_JobObjects",
+    # The spawn-free WSL probe: read the Lxss distro registrations instead
+    # of spawning `wsl.exe -l` at startup (core/src/wsl.rs).
+    "Win32_System_Registry",
     "Win32_System_Threading",
 ] }
 

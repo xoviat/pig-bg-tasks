@@ -155,6 +155,14 @@ pub fn sandbox_status(ctx: &Context) -> String {
     if let Ok(shell) = crate::runner::shell::resolve() {
         lines.push(format!("shell: {shell}"));
     }
+    // Windows only (the `powershell` tool exists only there): which
+    // PowerShell that tool resolved.
+    #[cfg(windows)]
+    {
+        if let Ok(ps) = crate::runner::powershell::resolve() {
+            lines.push(format!("powershell: {ps}"));
+        }
+    }
     lines.join("\n")
 }
 

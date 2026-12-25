@@ -1,5 +1,52 @@
 # Changelog
 
+## [Unreleased]
+
+- **`run_in_wsl` is offered only where WSL is detected** (`core/src/wsl.rs`, `src/ext/bash.rs`).
+  1. **A fast, spawn-free probe.** Both halves must hold: a `wsl.exe` on this host
+     (`%SystemRoot%\System32\wsl.exe`, else a real `wsl.exe` on `PATH` — a dangling WindowsApps
+     execution alias never counts) **and** a registered distro (a non-empty `DistributionName`
+     subkey under the per-user or machine `Lxss` keys, read through the Win32 registry API). No
+     `wsl.exe -l` and no process at all — a few path stats and one registry read — so the probe
+     that gates the schema at extension startup cannot stall it. Deliberately not cached: a
+     mid-session `wsl --install` is seen by the next probe (the tool schema itself is built once
+     at startup, so the parameter still appears after a restart).
+  2. **The schema follows the probe.** The `run_in_wsl` property and the description sentence are
+     in the `bash` tool only when detection succeeds; a stray `run_in_wsl=true` still refuses
+     fail-closed, now naming which half is missing (no `wsl.exe` / no registered distro / not a
+     Windows host).
+  3. `wsl::supported()` became `wsl::detected()`; both the `wsl` spec builder and the execute
+     path gate on it.
+
+- **New `powershell` tool (Windows)** (`src/ext/bash.rs`, `core/src/runner/powershell.rs` (new),
+  `core/src/runner/payload.rs`, `src/ext/{mod,commands}.rs`, `core/Cargo.toml`).
+  1. **Same options and behavior as `bash`** — background, timeout, quick window,
+     auto-background, steering, notifications, sandbox modes, denial-first escalation and
+     classification — except it has no `run_in_wsl`: the tool is registered only under
+     `cfg(windows)`, and an arriving `run_in_wsl=true` is refused rather than silently ignored.
+     One definition builder and ONE execute path serve both tools, parameterized by the new
+     `bash::Flavor` (shell resolution, spawn argv, which parameters exist); the guidelines that
+     name a shell are flavored too (`Start-Sleep` instead of `sleep` for PowerShell).
+  2. **Shell:** Windows PowerShell 5.1 first (`powershell.exe` on `PATH`, then
+     `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`), `pwsh.exe` on `PATH` only as
+     the fallback — one stat per candidate, no spawn, cached per process; the resolved path is
+     shown by `/sandbox`. Invocation is `-NoProfile -NonInteractive -ExecutionPolicy Bypass
+     -Command <payload>`, flags always before `-Command` (which must be last).
+  3. **Exit codes match bash.** The payload ends with a shim on its own line: a failing NATIVE
+     command reports its real code (`cmd /c exit 5` → 5, not 1), a failed cmdlet or unknown
+     command reports 1 (never a stale `$LASTEXITCODE` of 0), a success stays 0, and an explicit
+     `exit N` in the command is untouched.
+  4. **Oversized payloads take the new PowerShell shape** (`payload::PayloadShape`): the payload
+     moves into a `.ps1` written with a UTF-8 BOM (Windows PowerShell 5.1 reads a BOM-less script
+     as the ANSI code page) and the spawn becomes `powershell … -File <file>`; the 24 h sweep
+     covers `.ps1` alongside `.sh`. The bash shape is byte-for-byte unchanged, and the Git-Bash
+     startup probe still applies to bash jobs only (a PowerShell job never probes).
+  5. **Tests:** schema gating (`run_in_wsl` present iff detected), `bash`-minus-`powershell` option
+     parity, the `run_in_wsl` refusal, both probe halves (the path check against fabricated
+     inputs, the registry read against a planted `DistributionName`), the `.ps1` move and its
+     BOM, and Windows end-to-end runs — bare output, the exit-code matrix, the `.ps1` fallback,
+     and a confined spawn.
+
 ## [0.5.0] - 2026-12-24
 
 - **The deprecated `watch-tasks` socket machinery is gone** (`core/src/link/{server,client,mod}.rs`,
