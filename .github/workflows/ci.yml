@@ -70,10 +70,10 @@ jobs:
         run: cargo clippy --manifest-path extensions/pig-bg-tasks/Cargo.toml --all-targets -- -D warnings
 
       # The runner ships Git for Windows 2.56.x — the newest *stable*
-      # release — which is below the extension's minimum, so the Windows spec
-      # tests would skip. Install the release candidate the gate requires so
-      # they really run. pwsh, not bash: the installer replaces the Git Bash
-      # that a `shell: bash` step would be running from.
+      # release — so install the release candidate this extension is TESTED
+      # with (the minimum the exhausted-startup-retry failure names) and run
+      # the Windows spec tests against it. pwsh, not bash: the installer
+      # replaces the Git Bash that a `shell: bash` step would be running from.
       - name: Install Git for Windows 2.98.0-rc1.windows.1
         if: runner.os == 'Windows'
         shell: pwsh
