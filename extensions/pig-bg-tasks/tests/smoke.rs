@@ -124,18 +124,8 @@ fn confined_probe(f: &Fixture) -> bool {
     ];
     let roots =
         pig_bg_tasks::policy::writable_roots(Mode::WorkspaceWrite, &f.ws.to_string_lossy(), &[]);
-    let req =
-        pig_bg_tasks::runner::request::build_request(&argv, &f.ws.to_string_lossy(), &[], &roots);
     let log = f.logs.join("probe.log");
-    let spec = pig_bg_tasks::runner::proc::Spec {
-        argv,
-        cwd: f.ws.to_string_lossy().into_owned(),
-        env_extra: vec![],
-        log_path: log.to_string_lossy().into_owned(),
-        request: Some(req),
-        startup: None,
-        cleanup: vec![],
-    };
+    let spec = confined_spec(argv, &f.ws, Vec::new(), roots, &log, "probe");
     match pig_bg_tasks::runner::proc::Handle::start(spec) {
         Ok(h) => {
             let exit = h.wait();
@@ -170,6 +160,34 @@ fn confined(f: &Fixture, name: &str, script: &str, mode: Mode) -> (pig_bg_tasks:
     confined_in(f, name, script, mode, &f.ws.clone())
 }
 
+/// Build a confined spec the way the TOOL does — including the production
+/// MSYS startup handshake (`apply_startup_handshake`), so a transient
+/// `0xC0000142` inside mxc is retried here exactly as it is in production.
+/// The request is built last, from the (possibly instrumented) argv: that
+/// ordering is what the tool's own spec builder relies on.
+fn confined_spec(
+    argv: Vec<String>,
+    cwd: &std::path::Path,
+    env: Vec<(String, String)>,
+    roots: Vec<String>,
+    log: &std::path::Path,
+    job: &str,
+) -> pig_bg_tasks::runner::proc::Spec {
+    let mut spec = pig_bg_tasks::runner::proc::Spec {
+        argv,
+        cwd: cwd.to_string_lossy().into_owned(),
+        env_extra: Vec::new(),
+        log_path: log.to_string_lossy().into_owned(),
+        request: None,
+        startup: None,
+        cleanup: Vec::new(),
+    };
+    pig_bg_tasks::ext::bash::apply_startup_handshake(&mut spec, job);
+    let req = pig_bg_tasks::runner::request::build_request(&spec.argv, &spec.cwd, &env, &roots);
+    spec.request = Some(req);
+    spec
+}
+
 fn confined_in(
     f: &Fixture,
     name: &str,
@@ -179,22 +197,15 @@ fn confined_in(
 ) -> (pig_bg_tasks::bg::Exit, String) {
     let roots = pig_bg_tasks::policy::writable_roots(mode, &f.ws.to_string_lossy(), &[]);
     let argv = vec![f.shell.clone(), "-c".to_string(), script.to_string()];
-    let req = pig_bg_tasks::runner::request::build_request(
-        &argv,
-        &cwd.to_string_lossy(),
-        &[("PATH".to_string(), f.path.clone())],
-        &roots,
-    );
     let log = f.logs.join(format!("{name}.log"));
-    let spec = pig_bg_tasks::runner::proc::Spec {
+    let spec = confined_spec(
         argv,
-        cwd: cwd.to_string_lossy().into_owned(),
-        env_extra: vec![],
-        log_path: log.to_string_lossy().into_owned(),
-        request: Some(req),
-        startup: None,
-        cleanup: vec![],
-    };
+        cwd,
+        vec![("PATH".to_string(), f.path.clone())],
+        roots,
+        &log,
+        name,
+    );
     let h = pig_bg_tasks::runner::proc::Handle::start(spec).expect("confined spawn");
     let exit = h.wait();
     let body = std::fs::read_to_string(&log).unwrap_or_default();
@@ -457,22 +468,14 @@ fn s14_confined_kill() {
     ];
     let roots =
         pig_bg_tasks::policy::writable_roots(Mode::WorkspaceWrite, &f.ws.to_string_lossy(), &[]);
-    let req = pig_bg_tasks::runner::request::build_request(
-        &argv,
-        &f.ws.to_string_lossy(),
-        &[("PATH".to_string(), f.path.clone())],
-        &roots,
-    );
-    let log = f.logs.join("s14.log");
-    let spec = pig_bg_tasks::runner::proc::Spec {
+    let spec = confined_spec(
         argv,
-        cwd: f.ws.to_string_lossy().into_owned(),
-        env_extra: vec![],
-        log_path: log.to_string_lossy().into_owned(),
-        request: Some(req),
-        startup: None,
-        cleanup: vec![],
-    };
+        &f.ws,
+        vec![("PATH".to_string(), f.path.clone())],
+        roots,
+        &f.logs.join("s14.log"),
+        "s14",
+    );
     let h = pig_bg_tasks::runner::proc::Handle::start(spec).expect("confined spawn");
     std::thread::sleep(std::time::Duration::from_millis(800));
     assert!(h.try_wait().is_none(), "still sleeping");
@@ -516,16 +519,14 @@ fn s15_epoch_bind_and_status_shape() {
     let roots = pig_bg_tasks::policy::writable_roots(state.mode, &state.workspace, &[]);
     assert_eq!(roots.len(), 2, "workspace + temp: {roots:?}");
     let argv = vec![f.shell.clone(), "-c".to_string(), "echo S15_OK".into()];
-    let req = pig_bg_tasks::runner::request::build_request(&argv, &ws, &[], &roots);
-    let spec = pig_bg_tasks::runner::proc::Spec {
+    let spec = confined_spec(
         argv,
-        cwd: ws,
-        env_extra: vec![],
-        log_path: f.logs.join("s15.log").to_string_lossy().into_owned(),
-        request: Some(req),
-        startup: None,
-        cleanup: vec![],
-    };
+        std::path::Path::new(&ws),
+        Vec::new(),
+        roots,
+        &f.logs.join("s15.log"),
+        "s15",
+    );
     let h = pig_bg_tasks::runner::proc::Handle::start(spec).expect("spawn under bound state");
     let e = h.wait();
     assert_eq!(e.code, 0, "{e:?}");

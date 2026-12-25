@@ -70,6 +70,26 @@
      configured-shell test now asserts there is no gate, the WSL-launcher refusal has its own
      test, and the budget-exhausted test asserts the failure names the minimum version.
 
+- **The smoke suite runs the production startup handshake — and is no longer flaky**
+  (`src/ext/bash.rs` (new public `apply_startup_handshake`), `tests/smoke.rs`).
+  1. **Measured, not guessed.** 19 of 150 consecutive suite runs failed before this change, always
+     the same transient: a confined Windows Git Bash spawn died before its first byte with
+     `STATUS_DLL_INIT_FAILED` (`0xC0000142`, exit `-1073741502`) and an empty log — `s13` (7), `s03`
+     (3), `s01`/`s08` (2 each), `s04`/`s06`/`s09`/`s11`/`s15` (1 each). Every one of those specs was
+     hand-built with `startup: None`, so the suite bypassed the retry the tool itself has: it was
+     strictly flakier than what it tests.
+  2. **One definition of the handshake.** `apply_startup_handshake(&mut spec, job_id)` is exactly
+     what `build_spec` did inline — instrument `argv[2]`, attach the probe with
+     `STARTUP_MAX_ATTEMPTS`, suppress `BASH_ENV`/`ENV` — behind the same gates (a
+     `[shell, -c, payload]` line whose shell is a Windows `bash.exe`; PowerShell's argv never
+     matches, so both callers apply it unconditionally). In both, the confined request is built
+     from the instrumented argv afterwards, as before.
+  3. **The suite is exactly as resilient as the tool, never more.** All four confined spawn sites
+     (`confined_probe`, `confined_in` → s01–s13, s14, s15) go through the new `confined_spec`
+     helper; the bare `s05` spawn stays unprobed, matching production. Re-measured after the
+     change: **0 failures in 150 consecutive suite runs, and 0 in 15 full
+     `cargo test --all-targets` runs** (the CI command).
+
 ## [0.5.0] - 2026-12-24
 
 - **The deprecated `watch-tasks` socket machinery is gone** (`core/src/link/{server,client,mod}.rs`,

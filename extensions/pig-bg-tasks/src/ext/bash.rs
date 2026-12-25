@@ -501,27 +501,12 @@ fn build_spec(
     // Pre-start handshake + bounded retry for a confined Windows bash job —
     // the ONLY place that decides eligibility (docs/MSYS_DLL_INIT_RETRY.md):
     // the confined (mxc) branch we are already in, `[shell, -c, payload]`
-    // shape (this is exactly the argv built above), and a `bash.exe` on
-    // Windows. Everything else — bare, WSL, PowerShell, non-Windows hosts,
-    // any other shell — keeps the plain payload and a single attempt.
-    if flavor == Flavor::Bash && startup_probe_eligible(&spec.argv[0]) {
-        let token = startup_token(job_id);
-        // The request must be built from the INSTRUMENTED argv, so the
-        // payload changes before `build_request` below.
-        spec.argv[2] = instrumented_payload(&token, command);
-        spec.startup = Some(proc::StartupProbe::new(
-            startup_marker(&token),
-            STARTUP_MAX_ATTEMPTS,
-        ));
-        // At-most-once: an inherited `BASH_ENV`/`ENV` hook would run BEFORE
-        // the marker (bash sources it for a noninteractive shell), so a
-        // retry could execute it twice. Empty values suppress the hooks for
-        // this automation shell — the payload itself never needs them, and
-        // no blind pre-marker retry may coexist with an arbitrary startup
-        // hook that runs first.
-        spec.env_extra.push(("BASH_ENV".to_string(), String::new()));
-        spec.env_extra.push(("ENV".to_string(), String::new()));
-    }
+    // shape, and a `bash.exe` on Windows. That is exactly what
+    // `apply_startup_handshake` gates on, so a no-op here covers everything
+    // else — bare, WSL, PowerShell, non-Windows hosts, any other shell —
+    // which keep the plain payload and a single attempt. The request below
+    // is built from the INSTRUMENTED argv.
+    apply_startup_handshake(&mut spec, job_id);
 
     // The payload is final now (handshake prefix included): past the
     // platform's command-line/argument ceiling it moves into a script
@@ -614,6 +599,42 @@ fn credential_env(mode: Mode) -> Vec<(String, String)> {
 /// ([`shell::MIN_GIT_BASH_VERSION`](crate::runner::shell::MIN_GIT_BASH_VERSION)).
 fn startup_probe_eligible(shell_path: &str) -> bool {
     shell::is_bash_exe(shell_path)
+}
+
+/// Apply the production MSYS startup handshake to a caller-built spec:
+/// instrument `argv[2]` with the marker, attach the probe
+/// ([`STARTUP_MAX_ATTEMPTS`] fresh attempts on a pre-marker
+/// `0xC0000142`), and suppress the pre-marker startup hooks.
+///
+/// Returns `false` and leaves `spec` untouched when it is not a
+/// `[shell, -c, payload]` line or not a Windows `bash.exe` — the shape
+/// gate IS the flavor gate (PowerShell's argv never matches), so callers
+/// apply it unconditionally. Build the confined request FROM `spec.argv`
+/// AFTER this, so the request's command carries the instrumented payload.
+///
+/// Exposed so tests that assemble a spec by hand are exactly as resilient
+/// as the tool: a transient `0xC0000142` inside mxc is retried the same
+/// way in both, and a suite must never be flakier than what it tests.
+pub fn apply_startup_handshake(spec: &mut Spec, job_id: &str) -> bool {
+    if spec.argv.len() != 3 || spec.argv[1] != "-c" || !startup_probe_eligible(&spec.argv[0]) {
+        return false;
+    }
+    let token = startup_token(job_id);
+    let payload = instrumented_payload(&token, &spec.argv[2]);
+    spec.argv[2] = payload;
+    spec.startup = Some(proc::StartupProbe::new(
+        startup_marker(&token),
+        STARTUP_MAX_ATTEMPTS,
+    ));
+    // At-most-once: an inherited `BASH_ENV`/`ENV` hook would run BEFORE
+    // the marker (bash sources it for a noninteractive shell), so a
+    // retry could execute it twice. Empty values suppress the hooks for
+    // this automation shell — the payload itself never needs them, and
+    // no blind pre-marker retry may coexist with an arbitrary startup
+    // hook that runs first.
+    spec.env_extra.push(("BASH_ENV".to_string(), String::new()));
+    spec.env_extra.push(("ENV".to_string(), String::new()));
+    true
 }
 
 /// The payload prefix: a bash-builtin-only handshake on stderr, then the
@@ -1382,6 +1403,74 @@ mod tests {
         assert!(!startup_probe_eligible(
             r"C:\Program Files\Git\bin\bash.exe"
         ));
+    }
+
+    /// `apply_startup_handshake` is safe to call unconditionally: it acts
+    /// only on a `[shell, -c, payload]` line whose shell is a Windows
+    /// `bash.exe` — the shape gate, which PowerShell's argv and Unix paths
+    /// never pass — and then it instruments the payload, attaches the probe
+    /// with the full attempt budget, and suppresses the pre-marker hooks.
+    #[test]
+    fn startup_handshake_is_shape_gated_and_instruments_the_payload() {
+        let spec_of = |argv: &[&str]| Spec {
+            argv: argv.iter().map(|s| (*s).to_string()).collect(),
+            cwd: "/".to_string(),
+            env_extra: Vec::new(),
+            log_path: "/tmp/pi-handshake.log".to_string(),
+            request: None,
+            startup: None,
+            cleanup: Vec::new(),
+        };
+
+        // PowerShell's line: untouched — that is what makes the call
+        // unconditional in the spec builder and in the smoke suite
+        let mut ps = spec_of(&["powershell.exe", "-NoProfile", "-Command", "x"]);
+        assert!(!apply_startup_handshake(&mut ps, "job-ps"));
+        assert!(ps.startup.is_none());
+        assert_eq!(ps.argv[3], "x");
+        assert!(!ps.env_extra.iter().any(|(k, _)| k == "BASH_ENV"));
+
+        // a Unix bash path is never eligible
+        let mut unix = spec_of(&["/bin/bash", "-c", "x"]);
+        assert!(!apply_startup_handshake(&mut unix, "job-unix"));
+        assert!(unix.startup.is_none());
+        assert_eq!(unix.argv[2], "x");
+
+        // not a `-c` line at all (short-circuits before any indexing)
+        let mut odd = spec_of(&["bash.exe", "-c"]);
+        assert!(!apply_startup_handshake(&mut odd, "job-odd"));
+        assert!(odd.startup.is_none());
+
+        // the eligible line: instrumented, probed, hooks suppressed
+        #[cfg(windows)]
+        {
+            let mut ok = spec_of(&[r"C:\Program Files\Git\bin\bash.exe", "-c", "echo hi"]);
+            assert!(apply_startup_handshake(&mut ok, "job-ok"));
+            let payload = &ok.argv[2];
+            assert!(
+                payload.starts_with("printf '\\036PIG_BASH_READY:job-ok-"),
+                "{payload}"
+            );
+            assert!(payload.ends_with("; echo hi"), "{payload}");
+            let probe = ok.startup.as_ref().expect("probe attached");
+            assert_eq!(probe.max_attempts, STARTUP_MAX_ATTEMPTS);
+            let tok = payload
+                .split("PIG_BASH_READY:")
+                .nth(1)
+                .and_then(|s| s.split("\\036").next())
+                .expect("token in payload");
+            assert_eq!(
+                probe.marker,
+                startup_marker(tok),
+                "the probe waits for exactly this payload's marker"
+            );
+            for hook in ["BASH_ENV", "ENV"] {
+                assert!(
+                    ok.env_extra.iter().any(|(k, v)| k == hook && v.is_empty()),
+                    "{hook} suppressed"
+                );
+            }
+        }
     }
 
     #[test]
